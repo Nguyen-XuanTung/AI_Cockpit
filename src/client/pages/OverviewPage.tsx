@@ -9,6 +9,7 @@ import { useCockpit } from '../context/CockpitContext';
 const PLAN_LABELS: Record<string, string> = {
   ultra: 'Ultra',
   pro: 'Pro',
+  paid: 'Trả phí',
   free: 'Free',
   unknown: 'Chưa rõ',
 };
@@ -62,12 +63,15 @@ export function OverviewPage() {
           <div className="mt-1 tabular-nums text-2xl font-bold">{overview?.totalAccounts ?? 0}</div>
         </div>
         <div className="ac-panel p-4">
-          <div className="text-xs text-[var(--muted)]">Gói Ultra / Pro</div>
+          <div className="text-xs text-[var(--muted)]">Gói trả phí</div>
           <div className="mt-1 tabular-nums text-2xl font-bold">
-            {(overview?.planCounts.ultra ?? 0) + (overview?.planCounts.pro ?? 0)}
+            {(overview?.planCounts.ultra ?? 0) +
+              (overview?.planCounts.pro ?? 0) +
+              (overview?.planCounts.paid ?? 0)}
           </div>
           <div className="text-[11px] text-[var(--muted)]">
-            Ultra: {overview?.planCounts.ultra ?? 0}, Pro: {overview?.planCounts.pro ?? 0}
+            Ultra: {overview?.planCounts.ultra ?? 0}, Pro: {overview?.planCounts.pro ?? 0}, Trả phí:{' '}
+            {overview?.planCounts.paid ?? 0}
           </div>
         </div>
         <div className="ac-panel p-4">

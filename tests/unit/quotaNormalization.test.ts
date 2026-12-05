@@ -67,7 +67,7 @@ describe('Quota provider normalization', () => {
       payload: { usage: sampleUsage, credits: sampleCredits },
     });
 
-    expect(res.inferredPlanTier).toBe('pro');
+    expect(res.inferredPlanTier).toBe('paid');
     expect(res.groups).toHaveLength(4);
 
     const geminiWeekly = res.groups.find((g) => g.bucketId === 'gemini-weekly')!;
@@ -154,5 +154,80 @@ describe('Quota provider normalization', () => {
       'Model A',
       'Model B',
     ]);
+  });
+
+  it('handles 0%, 100%, unknown, disabled, malformed JSON, schema drift, and /credits safety guard', () => {
+    const edgeUsage = {
+      status: 'SUCCESS',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              description: 'Models within this group: Gemini 4 Neon',
+              buckets: [
+                {
+                  id: 'b-zero',
+                  name: 'Weekly Zero',
+                  window: 'weekly',
+                  remaining_fraction: 0,
+                  reset_time: '2026-12-10T10:00:00Z',
+                },
+                {
+                  id: 'b-full',
+                  name: '5h Full',
+                  window: '5h',
+                  remaining_fraction: 1,
+                  reset_time: '1970-01-01T00:00:00Z',
+                },
+                {
+                  id: 'b-unknown',
+                  name: 'Unknown Bucket',
+                  window: 'weekly',
+                },
+                {
+                  id: 'b-disabled',
+                  name: 'Disabled Bucket',
+                  window: 'weekly',
+                  disabled: true,
+                },
+              ],
+            },
+          ],
+        },
+      },
+    };
+
+    const unsafeCredits = {
+      status: 'SUCCESS',
+      num_turns: 1,
+      usage: { total_tokens: 42 },
+      command: { name: 'credits', data: { remaining_credits: 99 } },
+    };
+
+    const edgeRes = antigravityCliProvider.normalize({
+      accountId: 'acc-edge',
+      fetchedAt: '2026-12-05T10:00:00Z',
+      payload: { usage: edgeUsage, credits: unsafeCredits },
+    });
+
+    expect(edgeRes.inferredPlanTier).toBe('paid');
+    expect(edgeRes.groups).toHaveLength(4);
+    expect(edgeRes.groups.find((g) => g.bucketId === 'b-zero')?.remainingPercent).toBe(0);
+    expect(edgeRes.groups.find((g) => g.bucketId === 'b-zero')?.availabilityStatus).toBe('exhausted');
+    expect(edgeRes.groups.find((g) => g.bucketId === 'b-full')?.remainingPercent).toBe(100);
+    expect(edgeRes.groups.find((g) => g.bucketId === 'b-full')?.resetAtUtc).toBeNull();
+    expect(edgeRes.groups.find((g) => g.bucketId === 'b-unknown')?.availabilityStatus).toBe('unknown');
+    expect(edgeRes.groups.find((g) => g.bucketId === 'b-disabled')?.availabilityStatus).toBe('disabled');
+    expect(edgeRes.groups.some((g) => g.quotaCategory === 'google_ai_credits')).toBe(false);
+
+    // Malformed / drifted schemas return empty cleanly without throwing
+    expect(
+      antigravityCliProvider.normalize({
+        accountId: 'acc-bad',
+        payload: { usage: { status: 'ERROR', command: { name: 'unexpected' } } },
+      }).groups,
+    ).toEqual([]);
   });
 });

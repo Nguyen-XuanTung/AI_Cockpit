@@ -9,11 +9,22 @@ namespace AICockpitCompanion
         [STAThread]
         public static int Main(string[] args)
         {
+            bool allowLocalHttp = false;
+            bool minimized = false;
+
             foreach (string arg in args)
             {
                 if (string.Equals(arg, "--self-test", StringComparison.OrdinalIgnoreCase))
                 {
                     return SelfTest.Run();
+                }
+                if (string.Equals(arg, "--allow-local-http", StringComparison.OrdinalIgnoreCase))
+                {
+                    allowLocalHttp = true;
+                }
+                if (string.Equals(arg, "--minimized", StringComparison.OrdinalIgnoreCase))
+                {
+                    minimized = true;
                 }
             }
 
@@ -25,18 +36,9 @@ namespace AICockpitCompanion
                     return 0;
                 }
 
-                bool minimized = false;
-                foreach (string arg in args)
-                {
-                    if (string.Equals(arg, "--minimized", StringComparison.OrdinalIgnoreCase))
-                    {
-                        minimized = true;
-                    }
-                }
-
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new TrayAppContext(minimized));
+                Application.Run(new TrayAppContext(minimized, allowLocalHttp));
                 return 0;
             }
         }

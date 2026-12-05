@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { evaluateAccountAlerts } from '@shared/domain/alerts';
 import { redactSensitiveText } from '@shared/domain/quotaTime';
-import { escapeCsvFormula, SyncIngestPayloadSchema } from '@shared/domain/validation';
+import {
+  DevicePairConsumeSchema,
+  escapeCsvFormula,
+  SyncIngestPayloadSchema,
+} from '@shared/domain/validation';
 
 describe('Alert thresholds, secret redaction, and input validation', () => {
   const basePrefs = {
@@ -110,22 +114,44 @@ describe('Alert thresholds, secret redaction, and input validation', () => {
     expect(alerts.map((a) => a.alertType)).toEqual(['auth_required']);
   });
 
-  it('redacts OAuth tokens, refresh tokens, client secrets, and Bearer keys', () => {
+  it('redacts OAuth tokens, refresh tokens, client secrets, pair codes, emails, and Bearer keys', () => {
     const raw =
-      'Bearer acd_secret_token_123456 ya29.fake_access_token_xyz 1//fake_refresh_token_abc GOCSPX-fake_secret_999';
-    const safe = redactSensitiveText(raw);
+      'Bearer acd_secret_token_123456 ya29.fake_access_token_xyz 1//fake_refresh_token_abc GOCSPX-fake_secret_999 WIN-ABCDE-23456 user@example.invalid';
+    const safe = redactSensitiveText(raw, true);
     expect(safe).not.toContain('ya29.');
     expect(safe).not.toContain('1//');
     expect(safe).not.toContain('GOCSPX-');
     expect(safe).not.toContain('acd_secret_token_123456');
+    expect(safe).not.toContain('WIN-ABCDE-23456');
+    expect(safe).not.toContain('user@example.invalid');
   });
 
-  it('escapes spreadsheet formulas in CSV cells and validates sync payload', () => {
+  it('escapes spreadsheet formulas in CSV cells and validates opaque identities + pair codes', () => {
     expect(escapeCsvFormula('=SUM(A1:A2)')).toBe("'=SUM(A1:A2)");
     expect(escapeCsvFormula('+cmd|calc')).toBe("'+cmd|calc");
     expect(escapeCsvFormula('Normal text')).toBe('Normal text');
 
     const bad = SyncIngestPayloadSchema.safeParse({ agentVersion: '' });
     expect(bad.success).toBe(false);
+
+    const emailKeyRejected = SyncIngestPayloadSchema.safeParse({
+      agentVersion: '1.0.1',
+      syncedAt: '2026-12-05T10:00:00Z',
+      accounts: [
+        {
+          externalIdentityKey: 'agy-email:private@example.invalid',
+          displayName: 'Test',
+          connectionStatus: 'connected',
+        },
+      ],
+    });
+    expect(emailKeyRejected.success).toBe(false);
+
+    const badPair = DevicePairConsumeSchema.safeParse({
+      pairCode: 'BAD',
+      deviceName: 'PC',
+      publicKeyJwk: { kty: 'EC', crv: 'P-256', x: 'x'.repeat(43), y: 'y'.repeat(43) },
+    });
+    expect(badPair.success).toBe(false);
   });
 });

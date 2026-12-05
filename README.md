@@ -4,7 +4,7 @@ Bảng điều khiển cá nhân theo dõi hạn mức sử dụng Google Antigr
 
 ## Tính năng chính
 
-- Quản lý tập trung nhiều tài khoản Google (không giới hạn ở 10 tài khoản) với tên hiển thị, nhóm, màu nhận diện, thẻ, ghi chú và thứ tự tùy chỉnh.
+- Quản lý tập trung nhiều tài khoản Google (không giới hạn ở 10 tài khoản) với tên hiển thị, nhóm, màu nhận diện, thẻ, ghi chú, định danh mờ `acp:<uuid>` (không lộ email khi tắt chia sẻ) và thứ tự tùy chỉnh.
 - Truy vấn hạn mức Antigravity hợp lệ thông qua Google Antigravity CLI chính thức (`agy.exe`) trên Windows Companion với từng hồ sơ tách biệt và bảo vệ token bằng Windows DPAPI.
 - Phân tách rõ các nhóm dữ liệu: Antigravity Quota (5 giờ và tuần theo nhóm mô hình), Google AI Credits, Gemini Web (nhập thủ công) và Gemini API (Google Cloud).
 - Hiển thị thời điểm reset theo múi giờ Việt Nam (`Asia/Ho_Chi_Minh`) kèm đếm ngược và phân biệt rõ dữ liệu trực tiếp, dữ liệu đệm khi máy Windows tắt và dữ liệu thủ công.
@@ -37,13 +37,15 @@ Chi tiết vận hành xem tại [Hướng dẫn sử dụng (Tiếng Việt)](d
 
 - Google hiện không cung cấp REST API đám mây công khai cho hạn mức tiêu dùng Antigravity cá nhân. Khi máy Windows tắt, dashboard và LifeHub hiển thị bản đệm gần nhất kèm nhãn dữ liệu cũ và đếm ngược đến mốc reset đã biết.
 - `agy usage --json` trả về phần trăm còn lại (`remaining_fraction`) theo nhóm mô hình và mốc reset, không cung cấp tổng số token tối đa.
-- `agy usage --json` phân biệt được nhóm Free (chỉ có chu kỳ tuần) với nhóm trả phí (có chu kỳ 5 giờ và mô hình đối tác), nhưng không phân tách tự động giữa Google AI Pro và Ultra 5x/20x; người dùng có thể chọn gói trực tiếp trên giao diện.
+- `agy usage --json` phân biệt được nhóm Free (chỉ có chu kỳ tuần) với nhóm trả phí (`paid`, có chu kỳ 5 giờ và mô hình đối tác), nhưng không phân tách tự động giữa Google AI Pro và Ultra 5x/20x; người dùng có thể chọn gói trực tiếp trên giao diện (nhãn tự khai báo được giữ ưu tiên).
+- `agy.exe` (`v1.5.25`) chạy ở chế độ chỉ đọc; cô lập nhiều hồ sơ dựa vào `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` và thư mục `HOME`/`GEMINI_HOME` riêng nên trong vài giây truy vấn, token plaintext tồn tại tạm thời trong thư mục runtime được khóa ACL user-only trước khi xóa. Chi tiết xem tại [Báo cáo xử lý kiểm toán độc lập](docs/INDEPENDENT_AUDIT_RESOLUTION.md).
 - `gemini.google.com` bản web tiêu dùng chưa có API công khai nên tách riêng ở mục nhập thủ công.
 
 Xem phân tích đầy đủ tại [Nghiên cứu nguồn quota](docs/QUOTA_PROVIDER_RESEARCH.md).
 
 ## Tài liệu chi tiết
 
+- [Báo cáo xử lý kiểm toán độc lập (v1.0.1)](docs/INDEPENDENT_AUDIT_RESOLUTION.md)
 - [Kiến trúc hệ thống](docs/ARCHITECTURE.md)
 - [Đánh giá bảo mật](docs/SECURITY_REVIEW.md)
 - [Nghiên cứu nguồn quota](docs/QUOTA_PROVIDER_RESEARCH.md)

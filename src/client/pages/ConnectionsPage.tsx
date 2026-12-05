@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { KeyRound, Laptop, Pause, Play, ShieldCheck, Trash2 } from 'lucide-react';
+import { Check, Copy, KeyRound, Laptop, Pause, Play, ShieldCheck, Trash2 } from 'lucide-react';
 import { formatVietnamDateTime } from '@shared/domain/quotaTime';
 import { useCockpit } from '../context/CockpitContext';
 import { apiFetch } from '../lib/apiClient';
@@ -9,6 +9,18 @@ export function ConnectionsPage() {
   const timezone = settings?.timezone ?? 'Asia/Ho_Chi_Minh';
   const [pairInfo, setPairInfo] = useState<{ pairCode: string; expiresAt: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  async function handleCopyPairCode() {
+    if (!pairInfo) return;
+    try {
+      await navigator.clipboard.writeText(pairInfo.pairCode);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setCopied(false);
+    }
+  }
 
   async function handleGeneratePairCode() {
     setBusy(true);
@@ -65,34 +77,63 @@ export function ConnectionsPage() {
         </div>
 
         {pairInfo ? (
-          <div className="rounded-xl border border-[var(--primary)] bg-[var(--primary-soft)] p-4 text-center">
+          <div className="rounded-xl border border-[var(--primary)] bg-[var(--primary-soft)] p-4 text-center space-y-2">
             <div className="text-xs font-medium text-[var(--primary)]">
-              Nhập mã này vào Windows Companion cùng URL dashboard hiện tại:
+              Nhập mã định dạng WIN-XXXXX-XXXXX vào Windows Companion cùng URL dashboard hiện tại:
             </div>
-            <div className="mt-1 font-mono text-2xl font-bold tracking-widest text-[var(--text)]">
+            <div className="font-mono text-2xl font-bold tracking-widest text-[var(--text)]">
               {pairInfo.pairCode}
             </div>
-            <div className="mt-1 text-xs text-[var(--muted)]">
+            <div>
+              <button
+                type="button"
+                className="ac-btn-secondary min-h-[34px] px-3 text-xs"
+                onClick={() => void handleCopyPairCode()}
+              >
+                {copied ? <Check size={14} /> : <Copy size={14} />}
+                <span>{copied ? 'Đã sao chép mã' : 'Sao chép mã ghép nối'}</span>
+              </button>
+            </div>
+            <div className="text-xs text-[var(--muted)]">
               Hết hạn lúc {formatVietnamDateTime(pairInfo.expiresAt, timezone)}
             </div>
           </div>
         ) : null}
 
-        <div className="ac-subtle flex flex-wrap items-center justify-between gap-3 p-3.5 text-xs">
-          <div className="flex items-center gap-2 text-[var(--text-secondary)]">
-            <ShieldCheck size={16} className="text-[var(--primary)]" />
-            <span>
-              Windows Companion dùng trực tiếp Google Antigravity CLI chính thức trên máy bạn. Không gửi token Google lên đám mây.
-            </span>
+        <div className="ac-subtle space-y-2.5 p-3.5 text-xs">
+          <div className="font-semibold text-[var(--text)]">Quy trình 4 bước (không cần dùng terminal hằng ngày):</div>
+          <ol className="list-decimal pl-5 space-y-1 text-[var(--text-secondary)]">
+            <li>Tải và cài đặt Windows Companion từ GitHub Releases (ứng dụng tự phát hiện agy.exe trên máy).</li>
+            <li>Nếu chưa có Antigravity CLI, nhấn liên kết cài chính thức từ Google trong ứng dụng Companion.</li>
+            <li>Nhấn Tạo mã ghép nối bên trên và dán mã WIN-XXXXX-XXXXX vào Windows Companion.</li>
+            <li>Trong Windows Companion, nhấn Thêm tài khoản Google để đăng nhập từng tài khoản (5 đến 10 tài khoản) qua trình duyệt chính thức.</li>
+          </ol>
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="flex items-center gap-2 text-[var(--text-secondary)]">
+              <ShieldCheck size={16} className="text-[var(--primary)]" />
+              <span>
+                Token OAuth và khóa ký ECDSA P-256 luôn giữ cục bộ bằng Windows DPAPI.
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <a
+                href="https://antigravity.google/docs/install"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="ac-btn-secondary min-h-[36px] px-3 text-xs no-underline"
+              >
+                Cài đặt Antigravity CLI
+              </a>
+              <a
+                href="https://github.com/Nguyen-XuanTung/AI_Cockpit/releases/latest"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="ac-btn-secondary min-h-[36px] px-3 text-xs no-underline"
+              >
+                Tải Windows Companion (v1.0.1)
+              </a>
+            </div>
           </div>
-          <a
-            href="https://github.com/Nguyen-XuanTung/AI_Cockpit/releases/latest"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="ac-btn-secondary min-h-[36px] px-3 text-xs no-underline"
-          >
-            Tải Windows Companion (GitHub Releases)
-          </a>
         </div>
       </section>
 

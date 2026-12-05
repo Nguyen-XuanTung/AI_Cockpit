@@ -1,6 +1,8 @@
 import {
   DevicePairConsumeSchema,
+  DeviceRotateTokenSchema,
   DeviceUpdateSchema,
+  SyncDisconnectPayloadSchema,
   SyncIngestPayloadSchema,
 } from '../../shared/domain/validation';
 import { ingestAccountSyncBatch } from '../application/quotaIngestionService';
@@ -10,6 +12,72 @@ import { sha256Base64Url } from '../infrastructure/hmac';
 import { authenticateDeviceSyncRequest, generateRandomToken } from '../middleware/auth';
 import { checkRateLimit } from '../middleware/rateLimit';
 import { errorResponse, jsonResponse } from '../middleware/securityHeaders';
+
+async function loadSyncControlState(db: D1Database) {
+  const [refreshRows, deletedRows, metadataRows] = await Promise.all([
+    db
+      .prepare(
+        'SELECT id, external_identity_key FROM ai_accounts WHERE refresh_requested_at IS NOT NULL AND deleted_at IS NULL',
+      )
+      .all<{ id: string; external_identity_key: string | null }>(),
+    db
+      .prepare(
+        `SELECT external_identity_key FROM ai_accounts WHERE deleted_at IS NOT NULL AND external_identity_key IS NOT NULL
+         UNION
+         SELECT external_identity_key FROM deleted_account_tombstones`,
+      )
+      .all<{ external_identity_key: string }>(),
+    db
+      .prepare(
+        `SELECT id, external_identity_key, display_name, share_email_to_cloud, plan_tier, plan_source
+         FROM ai_accounts WHERE deleted_at IS NULL`,
+      )
+      .all<{
+        id: string;
+        external_identity_key: string | null;
+        display_name: string;
+        share_email_to_cloud: number;
+        plan_tier: string;
+        plan_source: string;
+      }>(),
+  ]);
+
+  return {
+    pendingRefreshKeys: refreshRows.results.map((r) => ({
+      accountId: r.id,
+      externalIdentityKey: r.external_identity_key,
+    })),
+    deletedIdentityKeys: deletedRows.results.map((r) => r.external_identity_key),
+    accountMetadata: metadataRows.results.map((r) => ({
+      accountId: r.id,
+      externalIdentityKey: r.external_identity_key,
+      displayName: r.display_name,
+      shareEmailToCloud: Number(r.share_email_to_cloud ?? 0) === 1,
+      planTier: r.plan_tier,
+      planSource: r.plan_source,
+    })),
+  };
+}
+
+async function isValidEcP256Jwk(jwk: {
+  kty: 'EC';
+  crv: 'P-256';
+  x: string;
+  y: string;
+}): Promise<boolean> {
+  try {
+    await crypto.subtle.importKey(
+      'jwk',
+      { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y, ext: true },
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['verify'],
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export async function handlePublicDeviceAndSyncRoutes(
   request: Request,
@@ -29,7 +97,11 @@ export async function handlePublicDeviceAndSyncRoutes(
       return errorResponse('VALIDATION_ERROR', 'Thông tin ghép nối thiết bị không hợp lệ', 400);
     }
 
-    const normalizedCode = parsed.data.pairCode.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const normalizedCode = parsed.data.pairCode;
+    const validKey = await isValidEcP256Jwk(parsed.data.publicKeyJwk);
+    if (!validKey) {
+      return errorResponse('INVALID_PUBLIC_KEY', 'Khóa công khai ECDSA P-256 không hợp lệ', 400);
+    }
     const codeHash = await sha256Base64Url(normalizedCode);
     const nowIso = new Date().toISOString();
 
@@ -60,8 +132,8 @@ export async function handlePublicDeviceAndSyncRoutes(
 
     await env.DB.prepare(
       `INSERT INTO sync_devices
-       (id, device_name, platform, agent_version, agy_cli_version, token_hash, status, poll_interval_seconds, last_seen_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
+       (id, device_name, platform, agent_version, agy_cli_version, token_hash, public_key_jwk, status, poll_interval_seconds, last_seen_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
     )
       .bind(
         deviceId,
@@ -70,6 +142,7 @@ export async function handlePublicDeviceAndSyncRoutes(
         parsed.data.agentVersion,
         parsed.data.agyCliVersion ?? null,
         tokenHash,
+        JSON.stringify(parsed.data.publicKeyJwk),
         settings.defaultPollIntervalSeconds,
         nowIso,
         nowIso,
@@ -88,7 +161,11 @@ export async function handlePublicDeviceAndSyncRoutes(
   }
 
   if (url.pathname === '/api/v1/sync/ingest' && request.method === 'POST') {
-    const authRes = await authenticateDeviceSyncRequest(request, env, { requireReplayHeaders: true });
+    const rawBody = await request.text();
+    const authRes = await authenticateDeviceSyncRequest(request, env, {
+      requireReplayHeaders: true,
+      rawBody,
+    });
     if (!authRes.ok) {
       return errorResponse(authRes.code, authRes.message, authRes.status);
     }
@@ -98,18 +175,24 @@ export async function handlePublicDeviceAndSyncRoutes(
       return errorResponse('RATE_LIMITED', 'Vượt quá giới hạn đồng bộ mỗi phút', 429);
     }
 
-    const body = await request.json().catch(() => null);
+    let body: unknown = null;
+    try {
+      body = rawBody ? JSON.parse(rawBody) : null;
+    } catch {
+      body = null;
+    }
     const parsed = SyncIngestPayloadSchema.safeParse(body);
     if (!parsed.success) {
       return errorResponse('VALIDATION_ERROR', 'Payload đồng bộ không đúng định dạng', 400);
     }
 
+    const controlState = await loadSyncControlState(env.DB);
     if (authRes.device.status === 'paused') {
       return jsonResponse({
         ok: true,
         paused: true,
         pollIntervalSeconds: authRes.device.pollIntervalSeconds,
-        pendingRefreshKeys: [],
+        ...controlState,
       });
     }
 
@@ -121,32 +204,33 @@ export async function handlePublicDeviceAndSyncRoutes(
       accounts: parsed.data.accounts,
     });
 
-    const refreshRows = await env.DB.prepare(
-      'SELECT id, external_identity_key FROM ai_accounts WHERE refresh_requested_at IS NOT NULL',
-    ).all<{ id: string; external_identity_key: string | null }>();
+    const latestControlState = await loadSyncControlState(env.DB);
 
     return jsonResponse({
       ok: true,
       paused: false,
       pollIntervalSeconds: authRes.device.pollIntervalSeconds,
       summary,
-      pendingRefreshKeys: refreshRows.results.map((r) => ({
-        accountId: r.id,
-        externalIdentityKey: r.external_identity_key,
-      })),
+      ...latestControlState,
     });
   }
 
   if (url.pathname === '/api/v1/sync/heartbeat' && request.method === 'POST') {
-    const authRes = await authenticateDeviceSyncRequest(request, env, { requireReplayHeaders: true });
+    const rawBody = await request.text();
+    const authRes = await authenticateDeviceSyncRequest(request, env, {
+      requireReplayHeaders: true,
+      rawBody,
+    });
     if (!authRes.ok) {
       return errorResponse(authRes.code, authRes.message, authRes.status);
     }
 
-    const body = (await request.json().catch(() => null)) as {
-      agentVersion?: string;
-      agyCliVersion?: string | null;
-    } | null;
+    let body: { agentVersion?: string; agyCliVersion?: string | null } | null = null;
+    try {
+      body = rawBody ? (JSON.parse(rawBody) as { agentVersion?: string; agyCliVersion?: string | null }) : null;
+    } catch {
+      body = null;
+    }
     const nowIso = new Date().toISOString();
     await env.DB.prepare(
       `UPDATE sync_devices
@@ -166,23 +250,115 @@ export async function handlePublicDeviceAndSyncRoutes(
       )
       .run();
 
-    const refreshRows = await env.DB.prepare(
-      'SELECT id, external_identity_key FROM ai_accounts WHERE refresh_requested_at IS NOT NULL',
-    ).all<{ id: string; external_identity_key: string | null }>();
+    const controlState = await loadSyncControlState(env.DB);
 
     return jsonResponse({
       ok: true,
       paused: authRes.device.status === 'paused',
       pollIntervalSeconds: authRes.device.pollIntervalSeconds,
-      pendingRefreshKeys: refreshRows.results.map((r) => ({
-        accountId: r.id,
-        externalIdentityKey: r.external_identity_key,
-      })),
+      ...controlState,
+    });
+  }
+
+  if (url.pathname === '/api/v1/sync/disconnect' && request.method === 'POST') {
+    const rawBody = await request.text();
+    const authRes = await authenticateDeviceSyncRequest(request, env, {
+      requireReplayHeaders: true,
+      rawBody,
+    });
+    if (!authRes.ok) {
+      return errorResponse(authRes.code, authRes.message, authRes.status);
+    }
+
+    let body: unknown = null;
+    try {
+      body = rawBody ? JSON.parse(rawBody) : null;
+    } catch {
+      body = null;
+    }
+    const parsed = SyncDisconnectPayloadSchema.safeParse(body);
+    if (!parsed.success) {
+      return errorResponse('VALIDATION_ERROR', 'Danh sách tài khoản ngắt kết nối không hợp lệ', 400);
+    }
+
+    const nowIso = new Date().toISOString();
+    let updatedCount = 0;
+    for (const identityKey of parsed.data.externalIdentityKeys) {
+      const res = await env.DB.prepare(
+        `UPDATE ai_accounts
+         SET connection_status = 'disconnected',
+             disconnected_at = ?,
+             last_error_code = 'LOCAL_PROFILE_REMOVED',
+             last_error_message = 'Hồ sơ cục bộ đã bị ngắt kết nối khỏi Windows Companion.',
+             updated_at = ?
+         WHERE external_identity_key = ? AND deleted_at IS NULL`,
+      )
+        .bind(nowIso, nowIso, identityKey)
+        .run();
+      updatedCount += Number(res.meta.changes ?? 0);
+    }
+
+    return jsonResponse({ ok: true, disconnectedCount: updatedCount });
+  }
+
+  if (url.pathname === '/api/v1/devices/self/rotate-token' && request.method === 'POST') {
+    const rawBody = await request.text();
+    const authRes = await authenticateDeviceSyncRequest(request, env, {
+      requireReplayHeaders: true,
+      rawBody,
+    });
+    if (!authRes.ok) {
+      return errorResponse(authRes.code, authRes.message, authRes.status);
+    }
+
+    let body: unknown = {};
+    try {
+      body = rawBody ? JSON.parse(rawBody) : {};
+    } catch {
+      body = {};
+    }
+    const parsed = DeviceRotateTokenSchema.safeParse(body);
+    if (!parsed.success) {
+      return errorResponse('VALIDATION_ERROR', 'Dữ liệu xoay vòng token không hợp lệ', 400);
+    }
+
+    if (parsed.data.publicKeyJwk && !(await isValidEcP256Jwk(parsed.data.publicKeyJwk))) {
+      return errorResponse('INVALID_PUBLIC_KEY', 'Khóa công khai ECDSA P-256 không hợp lệ', 400);
+    }
+
+    const newRawToken = `acd_${generateRandomToken(32)}`;
+    const newTokenHash = await sha256Base64Url(newRawToken);
+    const nowIso = new Date().toISOString();
+
+    await env.DB.prepare(
+      `UPDATE sync_devices
+       SET token_hash = ?,
+           public_key_jwk = COALESCE(?, public_key_jwk),
+           updated_at = ?
+       WHERE id = ?`,
+    )
+      .bind(
+        newTokenHash,
+        parsed.data.publicKeyJwk ? JSON.stringify(parsed.data.publicKeyJwk) : null,
+        nowIso,
+        authRes.device.deviceId,
+      )
+      .run();
+
+    return jsonResponse({
+      ok: true,
+      deviceId: authRes.device.deviceId,
+      deviceToken: newRawToken,
+      rotatedAt: nowIso,
     });
   }
 
   if (url.pathname === '/api/v1/devices/self/revoke' && request.method === 'POST') {
-    const authRes = await authenticateDeviceSyncRequest(request, env, { requireReplayHeaders: true });
+    const rawBody = await request.text();
+    const authRes = await authenticateDeviceSyncRequest(request, env, {
+      requireReplayHeaders: true,
+      rawBody,
+    });
     if (!authRes.ok) {
       return errorResponse(authRes.code, authRes.message, authRes.status);
     }

@@ -1,5 +1,5 @@
-export type PlanTier = 'free' | 'pro' | 'ultra' | 'unknown';
-export type PlanSource = 'inferred' | 'user_declared' | 'unknown';
+export type PlanTier = 'free' | 'paid' | 'pro' | 'ultra' | 'unknown';
+export type PlanSource = 'provider_verified' | 'inferred' | 'user_declared' | 'unknown';
 
 export type QuotaCategory =
   | 'antigravity_quota'
@@ -15,6 +15,7 @@ export type ConnectionStatus =
   | 'needs_reauth'
   | 'error'
   | 'offline'
+  | 'disconnected'
   | 'manual_only'
   | 'pending';
 
@@ -84,6 +85,8 @@ export interface AiAccount {
   lastErrorCode: string | null;
   lastErrorMessage: string | null;
   refreshRequestedAt: string | null;
+  disconnectedAt?: string | null;
+  deletedAt?: string | null;
   createdAt: string;
   updatedAt: string;
   quotaGroups: QuotaGroupState[];
@@ -169,6 +172,7 @@ export interface OverviewSummary {
   planCounts: {
     ultra: number;
     pro: number;
+    paid: number;
     free: number;
     unknown: number;
   };

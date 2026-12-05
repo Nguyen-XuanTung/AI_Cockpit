@@ -25,6 +25,9 @@ export interface IngestSummary {
   resetsObserved: number;
   alertsTriggered: number;
   dispatchedToLifehub: number;
+  skippedDeletedAccounts: number;
+  ignoredStaleReports: number;
+  migratedIdentityKeys: number;
 }
 
 export async function dispatchAlertToLifehub(
@@ -107,12 +110,34 @@ export async function ingestAccountSyncBatch(
     resetsObserved: 0,
     alertsTriggered: 0,
     dispatchedToLifehub: 0,
+    skippedDeletedAccounts: 0,
+    ignoredStaleReports: 0,
+    migratedIdentityKeys: 0,
   };
 
   for (const report of params.accounts) {
     summary.processedAccounts += 1;
 
-    // Match by explicit accountId first, then stable externalIdentityKey (never solely email).
+    // 1. Check permanent deletion tombstones before creating or updating anything.
+    const tombByKey = await env.DB.prepare(
+      'SELECT external_identity_key FROM deleted_account_tombstones WHERE external_identity_key = ?',
+    )
+      .bind(report.externalIdentityKey)
+      .first<{ external_identity_key: string }>();
+    const tombByPrev =
+      !tombByKey && report.previousExternalIdentityKey
+        ? await env.DB.prepare(
+            'SELECT external_identity_key FROM deleted_account_tombstones WHERE external_identity_key = ?',
+          )
+            .bind(report.previousExternalIdentityKey)
+            .first<{ external_identity_key: string }>()
+        : null;
+    if (tombByKey || tombByPrev) {
+      summary.skippedDeletedAccounts += 1;
+      continue;
+    }
+
+    // 2. Match by explicit accountId -> opaque externalIdentityKey -> one-time previousExternalIdentityKey.
     let existing = report.accountId
       ? await env.DB.prepare('SELECT * FROM ai_accounts WHERE id = ?')
           .bind(report.accountId)
@@ -125,8 +150,33 @@ export async function ingestAccountSyncBatch(
         .first<Record<string, unknown>>();
     }
 
+    let matchedViaPreviousKey = false;
+    if (!existing && report.previousExternalIdentityKey) {
+      existing = await env.DB.prepare('SELECT * FROM ai_accounts WHERE external_identity_key = ?')
+        .bind(report.previousExternalIdentityKey)
+        .first<Record<string, unknown>>();
+      if (existing) matchedViaPreviousKey = true;
+    }
+
+    // Never resurrect a soft-deleted account from Companion background sync.
+    if (existing && existing['deleted_at'] !== null && existing['deleted_at'] !== undefined) {
+      summary.skippedDeletedAccounts += 1;
+      continue;
+    }
+
     const accountId = existing ? String(existing['id']) : (report.accountId ?? crypto.randomUUID());
     const previousStatus = existing ? (String(existing['connection_status']) as ConnectionStatus) : null;
+    const existingSyncedMs = existing?.['last_synced_at'] ? Date.parse(String(existing['last_synced_at'])) : NaN;
+    const incomingSyncedMs = Date.parse(params.syncedAt);
+    const isAccountReportOlder =
+      Number.isFinite(existingSyncedMs) &&
+      Number.isFinite(incomingSyncedMs) &&
+      incomingSyncedMs < existingSyncedMs;
+
+    if (isAccountReportOlder) {
+      summary.ignoredStaleReports += 1;
+    }
+
     const shareEmail = existing
       ? Number(existing['share_email_to_cloud'] ?? 0) === 1
       : report.shareEmailToCloud;
@@ -169,7 +219,7 @@ export async function ingestAccountSyncBatch(
         availabilityStatus: q.availabilityStatus,
         dataSource: q.dataSource,
         fetchedAt: q.fetchedAt,
-        rawDescription: q.rawDescription,
+        rawDescription: redactSensitiveText(q.rawDescription, !shareEmail),
       }));
       // Deduplicate by (quotaCategory, groupKey, bucketId), preferring explicit items
       const map = new Map<string, Omit<QuotaGroupState, 'id'>>();
@@ -197,7 +247,7 @@ export async function ingestAccountSyncBatch(
           ? 'inferred'
           : existingPlanSource;
 
-    const safeErrMsg = report.errorMessage ? redactSensitiveText(report.errorMessage).slice(0, 500) : null;
+    const safeErrMsg = report.errorMessage ? redactSensitiveText(report.errorMessage, !shareEmail).slice(0, 500) : null;
     const hasLiveQuota = normalizedGroups.some(
       (g) => g.dataSource === 'live_cli' || g.dataSource === 'gcp_api',
     );
@@ -242,65 +292,119 @@ export async function ingestAccountSyncBatch(
         .bind(accountId, nowIso)
         .run();
     } else {
-      await env.DB.prepare(
-        `UPDATE ai_accounts
-         SET external_identity_key = COALESCE(external_identity_key, ?),
-             email = CASE WHEN share_email_to_cloud = 1 AND ? IS NOT NULL THEN ? ELSE email END,
-             plan_tier = ?,
-             plan_source = ?,
-             connection_status = ?,
-             last_authenticated_at = COALESCE(?, last_authenticated_at),
-             last_synced_at = ?,
-             last_live_data_at = ?,
-             last_error_code = ?,
-             last_error_message = ?,
-             refresh_requested_at = NULL,
-             updated_at = ?
-         WHERE id = ?`,
-      )
-        .bind(
-          report.externalIdentityKey,
-          safeEmail,
-          safeEmail,
-          nextPlanTier,
-          nextPlanSource,
-          report.connectionStatus,
-          report.lastAuthenticatedAt ?? null,
-          params.syncedAt,
-          nextLiveAt,
-          report.errorCode ?? null,
-          safeErrMsg,
-          nowIso,
-          accountId,
+      if (matchedViaPreviousKey) {
+        summary.migratedIdentityKeys += 1;
+      }
+      if (!isAccountReportOlder) {
+        const nextDisconnectedAt =
+          report.connectionStatus === 'connected'
+            ? null
+            : existing['disconnected_at']
+              ? String(existing['disconnected_at'])
+              : null;
+
+        await env.DB.prepare(
+          `UPDATE ai_accounts
+           SET external_identity_key = ?,
+               email = CASE WHEN share_email_to_cloud = 0 THEN NULL WHEN ? IS NOT NULL THEN ? ELSE email END,
+               plan_tier = ?,
+               plan_source = ?,
+               connection_status = ?,
+               disconnected_at = ?,
+               last_authenticated_at = COALESCE(?, last_authenticated_at),
+               last_synced_at = ?,
+               last_live_data_at = ?,
+               last_error_code = ?,
+               last_error_message = ?,
+               refresh_requested_at = NULL,
+               updated_at = ?
+           WHERE id = ?`,
         )
-        .run();
+          .bind(
+            matchedViaPreviousKey || !existing['external_identity_key']
+              ? report.externalIdentityKey
+              : String(existing['external_identity_key']),
+            safeEmail,
+            safeEmail,
+            nextPlanTier,
+            nextPlanSource,
+            report.connectionStatus,
+            nextDisconnectedAt,
+            report.lastAuthenticatedAt ?? null,
+            params.syncedAt,
+            nextLiveAt,
+            report.errorCode ?? null,
+            safeErrMsg,
+            nowIso,
+            accountId,
+          )
+          .run();
+      } else if (matchedViaPreviousKey) {
+        await env.DB.prepare(
+          'UPDATE ai_accounts SET external_identity_key = ?, updated_at = ? WHERE id = ?',
+        )
+          .bind(report.externalIdentityKey, nowIso, accountId)
+          .run();
+      }
     }
 
-    // Fetch existing groups for delta/reset detection
+    // Fetch existing groups for monotonic freshness check, delta/reset detection, and obsolete bucket pruning
     const prevGroupsRes = await env.DB.prepare(
-      'SELECT group_key, bucket_id, remaining_percent, reset_at_utc FROM quota_groups WHERE account_id = ?',
+      'SELECT id, provider_id, quota_category, group_key, bucket_id, remaining_percent, reset_at_utc, fetched_at FROM quota_groups WHERE account_id = ?',
     )
       .bind(accountId)
       .all<Record<string, unknown>>();
 
-    const prevGroupMap = new Map<string, { remainingPercent: number | null; resetAtUtc: string | null }>();
+    const prevGroupMap = new Map<
+      string,
+      {
+        id: string;
+        providerId: string;
+        quotaCategory: string;
+        groupKey: string;
+        bucketId: string;
+        remainingPercent: number | null;
+        resetAtUtc: string | null;
+        fetchedAt: string;
+      }
+    >();
     for (const row of prevGroupsRes.results) {
       prevGroupMap.set(`${String(row['group_key'])}:${String(row['bucket_id'])}`, {
+        id: String(row['id']),
+        providerId: String(row['provider_id']),
+        quotaCategory: String(row['quota_category']),
+        groupKey: String(row['group_key']),
+        bucketId: String(row['bucket_id']),
         remainingPercent:
           row['remaining_percent'] !== null && row['remaining_percent'] !== undefined
             ? Number(row['remaining_percent'])
             : null,
         resetAtUtc: row['reset_at_utc'] ? String(row['reset_at_utc']) : null,
+        fetchedAt: String(row['fetched_at']),
       });
     }
 
     const enrichedGroups: Array<Omit<QuotaGroupState, 'id'> & { resetObserved: boolean }> = [];
     const dbStmts: D1PreparedStatement[] = [];
+    const liveAntigravityKeys = new Set<string>();
 
     for (const g of normalizedGroups) {
-      summary.updatedGroups += 1;
       const key = `${g.groupKey}:${g.bucketId}`;
+      if (g.providerId === 'antigravity-cli' && g.quotaCategory === 'antigravity_quota' && g.dataSource === 'live_cli') {
+        liveAntigravityKeys.add(key);
+      }
+
       const prev = prevGroupMap.get(key) ?? null;
+      if (prev) {
+        const prevFetchedMs = Date.parse(prev.fetchedAt);
+        const incomingFetchedMs = Date.parse(g.fetchedAt);
+        if (Number.isFinite(prevFetchedMs) && Number.isFinite(incomingFetchedMs) && incomingFetchedMs < prevFetchedMs) {
+          summary.ignoredStaleReports += 1;
+          continue;
+        }
+      }
+
+      summary.updatedGroups += 1;
       const resetObserved = detectObservedReset(prev, {
         remainingPercent: g.remainingPercent,
         resetAtUtc: g.resetAtUtc,
@@ -414,6 +518,19 @@ export async function ingestAccountSyncBatch(
       }
 
       enrichedGroups.push({ ...g, resetObserved });
+    }
+
+    // Prune obsolete antigravity_quota buckets only when a fresh live CLI response returned active buckets
+    if (!isAccountReportOlder && report.connectionStatus === 'connected' && liveAntigravityKeys.size > 0) {
+      for (const [key, prev] of prevGroupMap.entries()) {
+        if (
+          prev.providerId === 'antigravity-cli' &&
+          prev.quotaCategory === 'antigravity_quota' &&
+          !liveAntigravityKeys.has(key)
+        ) {
+          dbStmts.push(env.DB.prepare('DELETE FROM quota_groups WHERE id = ?').bind(prev.id));
+        }
+      }
     }
 
     if (report.errorCode || report.connectionStatus !== 'connected') {

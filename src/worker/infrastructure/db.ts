@@ -128,7 +128,7 @@ export function mapAccountRow(
   const connectionStatus = (row['connection_status'] as ConnectionStatus) ?? 'pending';
   const hasLiveOrCliGroups = groups.some((g) => g.dataSource === 'live_cli' || g.dataSource === 'gcp_api');
   const isStale =
-    connectionStatus === 'manual_only'
+    connectionStatus === 'manual_only' || connectionStatus === 'disconnected'
       ? false
       : hasLiveOrCliGroups || lastLiveDataAt !== null
         ? isSnapshotStale(lastLiveDataAt, staleThresholdMinutes, nowMs)
@@ -161,6 +161,8 @@ export function mapAccountRow(
     lastErrorCode: row['last_error_code'] ? String(row['last_error_code']) : null,
     lastErrorMessage: row['last_error_message'] ? String(row['last_error_message']) : null,
     refreshRequestedAt: row['refresh_requested_at'] ? String(row['refresh_requested_at']) : null,
+    disconnectedAt: row['disconnected_at'] ? String(row['disconnected_at']) : null,
+    deletedAt: row['deleted_at'] ? String(row['deleted_at']) : null,
     createdAt: String(row['created_at']),
     updatedAt: String(row['updated_at']),
     quotaGroups: effectiveGroups,
@@ -278,11 +280,13 @@ export async function listAccountsWithQuota(
   db: D1Database,
   staleThresholdMinutes: number,
   nowMs = Date.now(),
+  options?: { includeDeleted?: boolean },
 ): Promise<AiAccount[]> {
+  const sql = options?.includeDeleted
+    ? 'SELECT * FROM ai_accounts ORDER BY is_favorite DESC, sort_order ASC, created_at ASC'
+    : 'SELECT * FROM ai_accounts WHERE deleted_at IS NULL ORDER BY is_favorite DESC, sort_order ASC, created_at ASC';
   const [accountsRes, groupsRes] = await Promise.all([
-    db
-      .prepare('SELECT * FROM ai_accounts ORDER BY is_favorite DESC, sort_order ASC, created_at ASC')
-      .all<Record<string, unknown>>(),
+    db.prepare(sql).all<Record<string, unknown>>(),
     db
       .prepare('SELECT * FROM quota_groups ORDER BY quota_category ASC, group_name ASC, bucket_id ASC')
       .all<Record<string, unknown>>(),
@@ -315,7 +319,7 @@ export async function computeOverviewSummary(
   ]);
 
   const devices = devicesRes.results.map(mapSyncDeviceRow);
-  const planCounts = { ultra: 0, pro: 0, free: 0, unknown: 0 };
+  const planCounts = { ultra: 0, pro: 0, paid: 0, free: 0, unknown: 0 };
   let needsReauthCount = 0;
   let lowQuotaCount = 0;
   let exhaustedCount = 0;

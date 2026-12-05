@@ -66,7 +66,7 @@ export function formatCountdownVi(
   if (!normalized) return 'Chưa kích hoạt chu kỳ';
   const targetMs = Date.parse(normalized);
   const diffMs = targetMs - nowMs;
-  if (diffMs <= 0) return 'Đã đến hạn reset';
+  if (diffMs <= 0) return 'Đã qua mốc reset (chờ đồng bộ mới)';
 
   const totalMinutes = Math.floor(diffMs / 60_000);
   const days = Math.floor(totalMinutes / (24 * 60));
@@ -143,12 +143,19 @@ export function computeBackoffDelayMs(
   return Math.max(250, Math.round(exp + jitter));
 }
 
-export function redactSensitiveText(input: string): string {
-  return input
+export function redactSensitiveText(input: string, redactEmails = false): string {
+  const withoutSecrets = input
     .replace(/ya29\.[A-Za-z0-9._-]+/g, '[REDACTED_TOKEN]')
     .replace(/1\/\/[A-Za-z0-9._/-]+/g, '[REDACTED_REFRESH]')
     .replace(/GOCSPX-[A-Za-z0-9._-]+/g, '[REDACTED_SECRET]')
     .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[REDACTED_JWT]')
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED_BEARER]')
-    .replace(/\b(ac|lh)_[A-Za-z0-9_-]{12,}/g, '[REDACTED_KEY]');
+    .replace(/\b(ac|acd|lhc|lh|whsec)_[A-Za-z0-9_-]{8,}/g, '[REDACTED_KEY]')
+    .replace(/\bWIN-[A-Z0-9]{4,6}-[A-Z0-9]{4,6}\b/gi, '[REDACTED_PAIR_CODE]');
+  if (!redactEmails) return withoutSecrets;
+  return withoutSecrets.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[REDACTED_EMAIL]');
+}
+
+export function containsEmailAddress(input: string): boolean {
+  return /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(input);
 }

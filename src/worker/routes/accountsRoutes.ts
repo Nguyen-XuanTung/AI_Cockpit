@@ -42,7 +42,12 @@ export async function handleAccountsRoutes(
 
   if (url.pathname === '/api/v1/accounts' && request.method === 'GET') {
     const settings = await getOrCreateOwnerSettings(env.DB, env.DEFAULT_TIMEZONE);
-    let accounts = await listAccountsWithQuota(env.DB, settings.staleThresholdMinutes);
+    const includeDeleted = url.searchParams.get('includeDeleted') === 'true';
+    const allAccounts = await listAccountsWithQuota(env.DB, settings.staleThresholdMinutes, Date.now(), {
+      includeDeleted,
+    });
+    let accounts = allAccounts.filter((a) => !a.deletedAt);
+    const deletedAccounts = includeDeleted ? allAccounts.filter((a) => Boolean(a.deletedAt)) : undefined;
 
     const plan = url.searchParams.get('plan')?.trim();
     const status = url.searchParams.get('status')?.trim();
@@ -82,7 +87,7 @@ export async function handleAccountsRoutes(
       });
     }
 
-    return jsonResponse({ accounts, settings });
+    return jsonResponse({ accounts, ...(deletedAccounts ? { deletedAccounts } : {}), settings });
   }
 
   if (url.pathname === '/api/v1/accounts' && request.method === 'POST') {
@@ -101,7 +106,9 @@ export async function handleAccountsRoutes(
     const planTier = d.planTier ?? 'unknown';
     const planSource = planTier === 'unknown' ? 'unknown' : 'user_declared';
 
-    const maxOrderRow = await env.DB.prepare('SELECT COALESCE(MAX(sort_order), 0) AS max_order FROM ai_accounts').first<{
+    const maxOrderRow = await env.DB.prepare(
+      'SELECT COALESCE(MAX(sort_order), 0) AS max_order FROM ai_accounts WHERE deleted_at IS NULL',
+    ).first<{
       max_order: number;
     }>();
     const nextOrder = Number(maxOrderRow?.max_order ?? 0) + 10;
@@ -173,7 +180,7 @@ export async function handleAccountsRoutes(
 
     if (request.method === 'GET') {
       const settings = await getOrCreateOwnerSettings(env.DB, env.DEFAULT_TIMEZONE);
-      const row = await env.DB.prepare('SELECT * FROM ai_accounts WHERE id = ?')
+      const row = await env.DB.prepare('SELECT * FROM ai_accounts WHERE id = ? AND deleted_at IS NULL')
         .bind(accountId)
         .first<Record<string, unknown>>();
       if (!row) {
@@ -214,7 +221,7 @@ export async function handleAccountsRoutes(
     }
 
     if (request.method === 'PATCH') {
-      const existing = await env.DB.prepare('SELECT * FROM ai_accounts WHERE id = ?')
+      const existing = await env.DB.prepare('SELECT * FROM ai_accounts WHERE id = ? AND deleted_at IS NULL')
         .bind(accountId)
         .first<Record<string, unknown>>();
       if (!existing) {
@@ -294,12 +301,79 @@ export async function handleAccountsRoutes(
     }
 
     if (request.method === 'DELETE') {
-      const del = await env.DB.prepare('DELETE FROM ai_accounts WHERE id = ?').bind(accountId).run();
-      if ((del.meta.changes ?? 0) === 0) {
+      const permanent = url.searchParams.get('permanent') === 'true';
+      const existing = await env.DB.prepare(
+        'SELECT id, external_identity_key FROM ai_accounts WHERE id = ?',
+      )
+        .bind(accountId)
+        .first<{ id: string; external_identity_key: string | null }>();
+      if (!existing) {
         return errorResponse('NOT_FOUND', 'Không tìm thấy tài khoản', 404);
       }
-      return jsonResponse({ ok: true });
+
+      const nowIso = new Date().toISOString();
+      if (!permanent) {
+        await env.DB.prepare(
+          'UPDATE ai_accounts SET deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE id = ?',
+        )
+          .bind(nowIso, nowIso, accountId)
+          .run();
+        return jsonResponse({ ok: true, softDeleted: true });
+      }
+
+      const stmts: D1PreparedStatement[] = [];
+      if (existing.external_identity_key && !existing.external_identity_key.includes('@')) {
+        stmts.push(
+          env.DB.prepare(
+            `INSERT OR REPLACE INTO deleted_account_tombstones (external_identity_key, account_id, deleted_at)
+             VALUES (?, ?, ?)`,
+          ).bind(existing.external_identity_key, accountId, nowIso),
+        );
+      }
+      stmts.push(env.DB.prepare('DELETE FROM ai_accounts WHERE id = ?').bind(accountId));
+      await env.DB.batch(stmts);
+      return jsonResponse({ ok: true, purged: true });
     }
+  }
+
+  const restoreMatch = /^\/api\/v1\/accounts\/([^/]+)\/restore$/.exec(url.pathname);
+  if (restoreMatch && request.method === 'POST') {
+    const accountId = decodeURIComponent(restoreMatch[1]!);
+    const existing = await env.DB.prepare('SELECT id, external_identity_key FROM ai_accounts WHERE id = ?')
+      .bind(accountId)
+      .first<{ id: string; external_identity_key: string | null }>();
+    if (!existing) {
+      return errorResponse('NOT_FOUND', 'Không tìm thấy tài khoản để khôi phục', 404);
+    }
+
+    const nowIso = new Date().toISOString();
+    const stmts: D1PreparedStatement[] = [
+      env.DB.prepare(
+        'UPDATE ai_accounts SET deleted_at = NULL, updated_at = ? WHERE id = ?',
+      ).bind(nowIso, accountId),
+    ];
+    if (existing.external_identity_key) {
+      stmts.push(
+        env.DB.prepare('DELETE FROM deleted_account_tombstones WHERE external_identity_key = ?').bind(
+          existing.external_identity_key,
+        ),
+      );
+    }
+    await env.DB.batch(stmts);
+
+    const settings = await getOrCreateOwnerSettings(env.DB, env.DEFAULT_TIMEZONE);
+    const [updatedRow, groupsRes] = await Promise.all([
+      env.DB.prepare('SELECT * FROM ai_accounts WHERE id = ?').bind(accountId).first<Record<string, unknown>>(),
+      env.DB.prepare('SELECT * FROM quota_groups WHERE account_id = ?').bind(accountId).all<Record<string, unknown>>(),
+    ]);
+    return jsonResponse({
+      ok: true,
+      account: mapAccountRow(
+        updatedRow!,
+        groupsRes.results.map(mapQuotaGroupRow),
+        settings.staleThresholdMinutes,
+      ),
+    });
   }
 
   const notifMatch = /^\/api\/v1\/accounts\/([^/]+)\/notifications$/.exec(url.pathname);
@@ -363,7 +437,7 @@ export async function handleAccountsRoutes(
   const manualMatch = /^\/api\/v1\/accounts\/([^/]+)\/manual-quota$/.exec(url.pathname);
   if (manualMatch && request.method === 'POST') {
     const accountId = decodeURIComponent(manualMatch[1]!);
-    const accountRow = await env.DB.prepare('SELECT id, connection_status FROM ai_accounts WHERE id = ?')
+    const accountRow = await env.DB.prepare('SELECT id, connection_status FROM ai_accounts WHERE id = ? AND deleted_at IS NULL')
       .bind(accountId)
       .first<{ id: string; connection_status: string }>();
     if (!accountRow) return errorResponse('NOT_FOUND', 'Không tìm thấy tài khoản', 404);
@@ -458,7 +532,7 @@ export async function handleAccountsRoutes(
     const accountId = decodeURIComponent(refreshMatch[1]!);
     const nowIso = new Date().toISOString();
     const res = await env.DB.prepare(
-      'UPDATE ai_accounts SET refresh_requested_at = ?, updated_at = ? WHERE id = ?',
+      'UPDATE ai_accounts SET refresh_requested_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL',
     )
       .bind(nowIso, nowIso, accountId)
       .run();

@@ -4,7 +4,12 @@ import {
   computeAccessKeyFingerprint,
   timingSafeEqualStrings,
 } from '../infrastructure/accessKey';
-import { sha256Base64Url } from '../infrastructure/hmac';
+import {
+  buildDeviceSyncCanonicalMessage,
+  sha256Base64Url,
+  sha256Hex,
+  verifyEcdsaP256Signature,
+} from '../infrastructure/hmac';
 
 export const SESSION_COOKIE_NAME = 'ac_session';
 export const CSRF_COOKIE_NAME = 'ac_csrf';
@@ -226,11 +231,36 @@ export function isLocalDevBypassAllowed(requestUrl: URL, env: Env): boolean {
   );
 }
 
+export function isLifehubServicePathAllowed(pathname: string, method: string): boolean {
+  const upperMethod = method.toUpperCase();
+  if (pathname === '/api/v1/auth/me' && upperMethod === 'GET') return true;
+  if (pathname === '/api/v1/auth/handoff/create' && upperMethod === 'POST') return true;
+  if (pathname === '/api/v1/overview' && upperMethod === 'GET') return true;
+  if (pathname === '/api/v1/history' && upperMethod === 'GET') return true;
+  if (pathname === '/api/v1/export' && upperMethod === 'GET') return true;
+  if (pathname === '/api/v1/settings' && (upperMethod === 'GET' || upperMethod === 'PATCH' || upperMethod === 'PUT')) {
+    return true;
+  }
+  if (pathname === '/api/v1/alerts' && upperMethod === 'GET') return true;
+  if (pathname === '/api/v1/accounts' && (upperMethod === 'GET' || upperMethod === 'POST')) return true;
+  if (pathname.startsWith('/api/v1/accounts/')) return true;
+  if (pathname === '/api/v1/devices' && upperMethod === 'GET') return true;
+  if (pathname === '/api/v1/devices/pair-code' && upperMethod === 'POST') return true;
+  if (
+    /^\/api\/v1\/devices\/[^/]+$/.test(pathname) &&
+    (upperMethod === 'PATCH' || upperMethod === 'DELETE')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export interface AuthenticatedDevice {
   deviceId: string;
   deviceName: string;
   status: string;
   pollIntervalSeconds: number;
+  publicKeyJwk: string | null;
 }
 
 export type DeviceAuthResult =
@@ -240,7 +270,7 @@ export type DeviceAuthResult =
 export async function authenticateDeviceSyncRequest(
   request: Request,
   env: Env,
-  options?: { requireReplayHeaders?: boolean },
+  options?: { requireReplayHeaders?: boolean; rawBody?: string },
 ): Promise<DeviceAuthResult> {
   const authHeader = request.headers.get('Authorization') ?? '';
   const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
@@ -257,7 +287,7 @@ export async function authenticateDeviceSyncRequest(
 
   const tokenHash = await sha256Base64Url(bearer);
   const device = await env.DB.prepare(
-    `SELECT id, device_name, status, poll_interval_seconds, revoked_at
+    `SELECT id, device_name, status, poll_interval_seconds, revoked_at, public_key_jwk
      FROM sync_devices
      WHERE id = ? AND token_hash = ?`,
   )
@@ -268,6 +298,7 @@ export async function authenticateDeviceSyncRequest(
       status: string;
       poll_interval_seconds: number;
       revoked_at: string | null;
+      public_key_jwk: string | null;
     }>();
 
   if (!device || device.revoked_at !== null || device.status === 'revoked') {
@@ -279,7 +310,8 @@ export async function authenticateDeviceSyncRequest(
     };
   }
 
-  if (options?.requireReplayHeaders !== false) {
+  const requireReplay = options?.requireReplayHeaders !== false;
+  if (requireReplay) {
     const tsRaw = (request.headers.get('X-Sync-Timestamp') ?? '').trim();
     const nonce = (request.headers.get('X-Sync-Nonce') ?? '').trim();
     if (!tsRaw || !nonce || nonce.length < 12 || nonce.length > 96) {
@@ -317,6 +349,55 @@ export async function authenticateDeviceSyncRequest(
         message: 'Nonce đồng bộ đã được sử dụng trước đó.',
       };
     }
+
+    if (device.public_key_jwk) {
+      const sigHeader = (request.headers.get('X-Sync-Signature') ?? '').trim();
+      if (!sigHeader) {
+        return {
+          ok: false,
+          status: 401,
+          code: 'INVALID_SIGNATURE',
+          message: 'Thiếu chữ ký ECDSA xác thực yêu cầu đồng bộ.',
+        };
+      }
+      let parsedJwk: { kty: 'EC'; crv: 'P-256'; x: string; y: string } | null = null;
+      try {
+        parsedJwk = JSON.parse(device.public_key_jwk) as {
+          kty: 'EC';
+          crv: 'P-256';
+          x: string;
+          y: string;
+        };
+      } catch {
+        parsedJwk = null;
+      }
+      if (!parsedJwk) {
+        return {
+          ok: false,
+          status: 401,
+          code: 'INVALID_SIGNATURE',
+          message: 'Khóa công khai của thiết bị không hợp lệ.',
+        };
+      }
+      const pathname = new URL(request.url).pathname;
+      const bodyHashHex = await sha256Hex(options?.rawBody ?? '');
+      const canonical = buildDeviceSyncCanonicalMessage(
+        request.method,
+        pathname,
+        tsRaw,
+        nonce,
+        bodyHashHex,
+      );
+      const sigValid = await verifyEcdsaP256Signature(parsedJwk, canonical, sigHeader);
+      if (!sigValid) {
+        return {
+          ok: false,
+          status: 401,
+          code: 'INVALID_SIGNATURE',
+          message: 'Chữ ký yêu cầu đồng bộ không hợp lệ hoặc nội dung đã bị thay đổi.',
+        };
+      }
+    }
   }
 
   return {
@@ -326,6 +407,7 @@ export async function authenticateDeviceSyncRequest(
       deviceName: device.device_name,
       status: device.status,
       pollIntervalSeconds: device.poll_interval_seconds,
+      publicKeyJwk: device.public_key_jwk ?? null,
     },
   };
 }

@@ -66,7 +66,11 @@ export function QuotaBar({
           {group.groupName} ({windowLabel})
         </span>
         <span className="tabular-nums shrink-0 font-semibold text-[var(--text)]">
-          {pct !== null ? `${pct}%` : 'Chưa xác định'}
+          {group.availabilityStatus === 'disabled'
+            ? 'Tạm vô hiệu hóa'
+            : pct !== null
+              ? `${pct}%`
+              : 'Chưa xác định'}
         </span>
       </div>
 

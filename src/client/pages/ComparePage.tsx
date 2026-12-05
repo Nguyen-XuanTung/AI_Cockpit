@@ -3,6 +3,14 @@ import { Link } from 'react-router-dom';
 import { formatCountdownVi, formatVietnamTimeShort } from '@shared/domain/quotaTime';
 import { useCockpit } from '../context/CockpitContext';
 
+const PLAN_LABELS: Record<string, string> = {
+  ultra: 'Ultra',
+  pro: 'Pro',
+  paid: 'Trả phí',
+  free: 'Free',
+  unknown: 'Chưa rõ',
+};
+
 export function ComparePage() {
   const { accounts, settings } = useCockpit();
   const timezone = settings?.timezone ?? 'Asia/Ho_Chi_Minh';
@@ -65,8 +73,8 @@ export function ComparePage() {
                       {acc.displayName}
                     </Link>
                   </td>
-                  <td className="px-3 py-3 uppercase text-xs text-[var(--muted)]">
-                    {acc.planTier}
+                  <td className="px-3 py-3 text-xs text-[var(--muted)]">
+                    {PLAN_LABELS[acc.planTier] ?? acc.planTier}
                   </td>
                   <td className="px-3 py-3 text-xs text-[var(--muted)]">
                     {acc.isStale ? 'Bộ đệm cũ' : acc.connectionStatus}

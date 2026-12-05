@@ -1,6 +1,10 @@
 import { runRetentionAndHealthTick } from './application/retentionService';
 import type { Env } from './env';
-import { authenticateRequest, verifyCsrfAndOrigin } from './middleware/auth';
+import {
+  authenticateRequest,
+  isLifehubServicePathAllowed,
+  verifyCsrfAndOrigin,
+} from './middleware/auth';
 import {
   applySecurityHeaders,
   errorResponse,
@@ -22,6 +26,7 @@ async function routeApiRequest(request: Request, url: URL, env: Env): Promise<Re
     return jsonResponse({
       status: 'ok',
       service: 'ai-cockpit',
+      version: '1.0.1',
       apiVersion: 'v1',
       timestamp: new Date().toISOString(),
     });
@@ -40,6 +45,17 @@ async function routeApiRequest(request: Request, url: URL, env: Env): Promise<Re
 
   if (!verifyCsrfAndOrigin(request, url, principal)) {
     return errorResponse('CSRF_FAILED', 'Yêu cầu không hợp lệ (CSRF hoặc Origin không khớp)', 403);
+  }
+
+  if (
+    principal.kind === 'lifehub_service' &&
+    !isLifehubServicePathAllowed(url.pathname, request.method)
+  ) {
+    return errorResponse(
+      'FORBIDDEN_SCOPE',
+      'Service token LifeHub không có quyền truy cập endpoint này',
+      403,
+    );
   }
 
   const protectedAuthRes = await handleProtectedAuthRoutes(request, url, env, principal);

@@ -151,7 +151,13 @@ export function AccountDetailPage() {
           <div>
             <h1 className="text-2xl font-bold tracking-tight">{account.displayName}</h1>
             <p className="text-xs text-[var(--muted)]">
-              {account.email ?? 'Ẩn email trên cloud'} · Gói {account.planTier.toUpperCase()} · Nhóm{' '}
+              {account.email ?? 'Ẩn email trên cloud'} · Gói{' '}
+              {account.planTier === 'paid'
+                ? 'TRẢ PHÍ'
+                : account.planTier === 'unknown'
+                  ? 'CHƯA RÕ'
+                  : account.planTier.toUpperCase()}{' '}
+              ({account.planSource === 'user_declared' ? 'tự khai báo' : account.planSource === 'inferred' ? 'từ CLI' : account.planSource}) · Nhóm{' '}
               {account.accountGroup}
             </p>
           </div>

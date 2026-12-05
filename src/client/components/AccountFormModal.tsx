@@ -122,6 +122,7 @@ export function AccountFormModal({
               >
                 <option value="unknown">Chưa xác định</option>
                 <option value="free">Free</option>
+                <option value="paid">Trả phí (chưa rõ Pro/Ultra)</option>
                 <option value="pro">Google AI Pro</option>
                 <option value="ultra">Google AI Ultra</option>
               </select>

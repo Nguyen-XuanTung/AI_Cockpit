@@ -36,6 +36,10 @@ interface AgyUsageEnvelope {
 
 interface AgyCreditsEnvelope {
   status?: string;
+  num_turns?: number;
+  usage?: {
+    total_tokens?: number;
+  };
   command?: {
     name?: string;
     data?: {
@@ -78,9 +82,9 @@ export function inferAntigravityPlanTier(groups: Array<Omit<QuotaGroupState, 'id
     /(neon|carbon|orchestrator)/i.test(g.modelNames.join(' ')),
   );
 
-  // Google does not expose Pro vs Ultra 5x/20x in agy usage; never guess Ultra automatically.
+  // Google does not expose Pro vs Ultra 5x/20x in agy usage; report 'paid' and never guess Pro/Ultra.
   if (hasFiveHour || hasThirdParty || hasFrontierGemini) {
-    return 'pro';
+    return 'paid';
   }
   return 'free';
 }
@@ -92,17 +96,22 @@ export function parseAgyUsagePayload(
 ): Array<Omit<QuotaGroupState, 'id'>> {
   if (!payload || typeof payload !== 'object') return [];
   const envelope = payload as AgyUsageEnvelope;
+  if (typeof envelope.status === 'string' && envelope.status.toUpperCase() !== 'SUCCESS') {
+    return [];
+  }
   const rawGroups = envelope.command?.name === 'usage' ? envelope.command.data?.groups : undefined;
   if (!Array.isArray(rawGroups)) return [];
 
   const result: Array<Omit<QuotaGroupState, 'id'>> = [];
   for (const group of rawGroups) {
+    if (!group || typeof group !== 'object') continue;
     const groupName = typeof group.name === 'string' && group.name.trim() ? group.name.trim() : 'Nhóm mô hình';
     const groupKey = slugifyGroupKey(groupName);
     const modelNames = extractModelsFromDescription(group.description);
     const buckets = Array.isArray(group.buckets) ? group.buckets : [];
 
     for (const bucket of buckets) {
+      if (!bucket || typeof bucket !== 'object') continue;
       const bucketId = typeof bucket.id === 'string' ? bucket.id.trim() : '';
       if (!bucketId) continue;
 
@@ -157,7 +166,16 @@ export function parseAgyCreditsPayload(
 ): Omit<QuotaGroupState, 'id'> | null {
   if (!payload || typeof payload !== 'object') return null;
   const envelope = payload as AgyCreditsEnvelope;
+  if (typeof envelope.status === 'string' && envelope.status.toUpperCase() !== 'SUCCESS') {
+    return null;
+  }
   if (envelope.command?.name !== 'credits') return null;
+  if (
+    (typeof envelope.num_turns === 'number' && envelope.num_turns > 0) ||
+    (typeof envelope.usage?.total_tokens === 'number' && envelope.usage.total_tokens > 0)
+  ) {
+    return null;
+  }
   const credits = envelope.command.data?.remaining_credits;
   if (typeof credits !== 'number' || !Number.isFinite(credits) || credits < 0) {
     return null;

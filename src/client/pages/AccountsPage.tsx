@@ -21,8 +21,16 @@ import { useCockpit } from '../context/CockpitContext';
 const PLAN_LABELS: Record<string, string> = {
   ultra: 'Ultra',
   pro: 'Pro',
+  paid: 'Trả phí',
   free: 'Free',
   unknown: 'Chưa rõ',
+};
+
+const PLAN_SOURCE_LABELS: Record<string, string> = {
+  user_declared: 'Tự khai báo',
+  inferred: 'Từ CLI',
+  provider_verified: 'Xác minh',
+  unknown: 'Chưa rõ nguồn',
 };
 
 const STATUS_LABELS: Record<string, string> = {
@@ -31,6 +39,7 @@ const STATUS_LABELS: Record<string, string> = {
   needs_reauth: 'Cần xác thực lại',
   error: 'Lỗi đồng bộ',
   offline: 'Ngoại tuyến',
+  disconnected: 'Đã ngắt kết nối',
   manual_only: 'Thủ công',
   pending: 'Chờ đồng bộ',
 };
@@ -48,6 +57,25 @@ export function AccountsPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [manualTarget, setManualTarget] = useState<AiAccount | null>(null);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
+  const [showDeleted, setShowDeleted] = useState(false);
+  const [deletedAccounts, setDeletedAccounts] = useState<AiAccount[]>([]);
+
+  async function loadDeletedAccounts() {
+    const res = await apiFetch<{ deletedAccounts?: AiAccount[] }>('/api/v1/accounts?includeDeleted=true');
+    setDeletedAccounts(res.deletedAccounts ?? []);
+  }
+
+  async function handleRestore(acc: AiAccount) {
+    await apiFetch(`/api/v1/accounts/${encodeURIComponent(acc.id)}/restore`, { method: 'POST', json: {} });
+    setActionMessage(`Đã khôi phục tài khoản ${acc.displayName}.`);
+    await Promise.all([refreshData(), loadDeletedAccounts()]);
+  }
+
+  async function handlePermanentPurge(acc: AiAccount) {
+    await apiFetch(`/api/v1/accounts/${encodeURIComponent(acc.id)}?permanent=true`, { method: 'DELETE' });
+    setActionMessage(`Đã xóa vĩnh viễn ${acc.displayName} và chặn đồng bộ lại.`);
+    await Promise.all([refreshData(), loadDeletedAccounts()]);
+  }
 
   const availableModelGroups = useMemo(() => {
     const map = new Map<string, string>();
@@ -119,8 +147,11 @@ export function AccountsPage() {
 
   async function handleDelete(acc: AiAccount) {
     await apiFetch(`/api/v1/accounts/${encodeURIComponent(acc.id)}`, { method: 'DELETE' });
-    setActionMessage(`Đã xóa ${acc.displayName} khỏi AI Cockpit.`);
+    setActionMessage(`Đã xóa tạm thời ${acc.displayName} (có thể khôi phục trong mục Tài khoản đã xóa).`);
     await refreshData();
+    if (showDeleted) {
+      await loadDeletedAccounts();
+    }
   }
 
   async function handleMove(index: number, delta: -1 | 1) {
@@ -146,17 +177,30 @@ export function AccountsPage() {
             Hỗ trợ quản lý nhiều tài khoản Google độc lập, không giới hạn số lượng.
           </p>
         </div>
-        <button
-          type="button"
-          className="ac-btn-primary"
-          onClick={() => {
-            setEditingAccount(null);
-            setModalOpen(true);
-          }}
-        >
-          <Plus size={16} />
-          <span>Thêm tài khoản</span>
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            className="ac-btn-secondary"
+            onClick={() => {
+              const next = !showDeleted;
+              setShowDeleted(next);
+              if (next) void loadDeletedAccounts();
+            }}
+          >
+            <span>{showDeleted ? 'Ẩn tài khoản đã xóa' : 'Tài khoản đã xóa'}</span>
+          </button>
+          <button
+            type="button"
+            className="ac-btn-primary"
+            onClick={() => {
+              setEditingAccount(null);
+              setModalOpen(true);
+            }}
+          >
+            <Plus size={16} />
+            <span>Thêm tài khoản</span>
+          </button>
+        </div>
       </div>
 
       <div className="ac-panel grid grid-cols-1 gap-2.5 p-3.5 sm:grid-cols-2 lg:grid-cols-5">
@@ -181,6 +225,7 @@ export function AccountsPage() {
           <option value="all">Tất cả gói</option>
           <option value="ultra">Ultra</option>
           <option value="pro">Pro</option>
+          <option value="paid">Trả phí</option>
           <option value="free">Free</option>
           <option value="unknown">Chưa rõ</option>
         </select>
@@ -279,7 +324,10 @@ export function AccountsPage() {
                     </td>
 
                     <td className="px-3 py-3 whitespace-nowrap text-xs font-medium">
-                      {PLAN_LABELS[acc.planTier] ?? acc.planTier}
+                      <div>{PLAN_LABELS[acc.planTier] ?? acc.planTier}</div>
+                      <div className="text-[11px] font-normal text-[var(--muted)]">
+                        {PLAN_SOURCE_LABELS[acc.planSource] ?? acc.planSource}
+                      </div>
                     </td>
 
                     <td className="px-3 py-3 whitespace-nowrap text-xs">
@@ -463,6 +511,42 @@ export function AccountsPage() {
           </div>
         </>
       )}
+
+      {showDeleted ? (
+        <section className="ac-panel space-y-3 p-4">
+          <h2 className="text-sm font-semibold">Tài khoản đã xóa ({deletedAccounts.length})</h2>
+          {deletedAccounts.length === 0 ? (
+            <p className="text-xs text-[var(--muted)]">Không có tài khoản nào đang nằm trong thùng rác.</p>
+          ) : (
+            <ul className="divide-y divide-[var(--border)] text-xs">
+              {deletedAccounts.map((acc) => (
+                <li key={acc.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                  <div>
+                    <span className="font-semibold text-[var(--text)]">{acc.displayName}</span>
+                    <span className="ml-2 text-[var(--muted)]">{acc.accountGroup}</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      className="ac-btn-secondary min-h-[34px] px-3 text-xs"
+                      onClick={() => void handleRestore(acc)}
+                    >
+                      Khôi phục
+                    </button>
+                    <button
+                      type="button"
+                      className="ac-btn-secondary min-h-[34px] px-3 text-xs text-[var(--danger)]"
+                      onClick={() => void handlePermanentPurge(acc)}
+                    >
+                      Xóa vĩnh viễn
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      ) : null}
 
       <AccountFormModal
         open={modalOpen}

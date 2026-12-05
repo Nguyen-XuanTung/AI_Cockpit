@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
-export const PlanTierSchema = z.enum(['free', 'pro', 'ultra', 'unknown']);
-export const PlanSourceSchema = z.enum(['inferred', 'user_declared', 'unknown']);
+export const PlanTierSchema = z.enum(['free', 'paid', 'pro', 'ultra', 'unknown']);
+export const PlanSourceSchema = z.enum(['provider_verified', 'inferred', 'user_declared', 'unknown']);
 export const QuotaCategorySchema = z.enum([
   'antigravity_quota',
   'google_ai_credits',
@@ -15,6 +15,7 @@ export const ConnectionStatusSchema = z.enum([
   'needs_reauth',
   'error',
   'offline',
+  'disconnected',
   'manual_only',
   'pending',
 ]);
@@ -33,8 +34,26 @@ export const HexColorSchema = z
   .trim()
   .regex(/^#[0-9a-fA-F]{6}$/, 'Màu sắc phải ở định dạng hex 6 ký tự');
 
+export const COMPANION_PAIR_CODE_REGEX = /^WIN[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{10}$/;
+
+const NO_EMAIL_IDENTITY_ERROR = 'Định danh tài khoản phải ở dạng mã ẩn danh, không chứa email';
+
+export const OpaqueExternalIdentitySchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(160)
+  .refine((v) => !v.includes('@'), NO_EMAIL_IDENTITY_ERROR);
+
+export const EcP256PublicKeyJwkSchema = z.object({
+  kty: z.literal('EC'),
+  crv: z.literal('P-256'),
+  x: z.string().trim().min(40).max(64),
+  y: z.string().trim().min(40).max(64),
+});
+
 export const AccountCreateSchema = z.object({
-  externalIdentityKey: z.string().trim().min(1).max(160).nullable().optional(),
+  externalIdentityKey: OpaqueExternalIdentitySchema.nullable().optional(),
   email: z.string().trim().email().max(180).nullable().optional(),
   shareEmailToCloud: z.boolean().optional(),
   displayName: z.string().trim().min(1).max(80),
@@ -120,7 +139,8 @@ export const SyncQuotaItemSchema = z.object({
 });
 
 export const SyncAccountReportSchema = z.object({
-  externalIdentityKey: z.string().trim().min(1).max(160),
+  externalIdentityKey: OpaqueExternalIdentitySchema,
+  previousExternalIdentityKey: z.string().trim().min(1).max(160).nullable().optional(),
   accountId: z.string().trim().min(1).max(80).optional(),
   displayName: z.string().trim().min(1).max(80),
   email: z.string().trim().email().max(180).nullable().optional(),
@@ -143,11 +163,27 @@ export const SyncIngestPayloadSchema = z.object({
 });
 
 export const DevicePairConsumeSchema = z.object({
-  pairCode: z.string().trim().min(6).max(32),
+  pairCode: z
+    .string()
+    .trim()
+    .transform((s) => s.toUpperCase().replace(/[^A-Z0-9]/g, ''))
+    .refine(
+      (s) => COMPANION_PAIR_CODE_REGEX.test(s),
+      'Mã ghép nối phải có định dạng WIN-XXXXX-XXXXX',
+    ),
   deviceName: z.string().trim().min(1).max(80),
   platform: z.enum(['windows', 'macos', 'linux', 'other']).default('windows'),
-  agentVersion: z.string().trim().min(1).max(40).default('1.0.0'),
+  agentVersion: z.string().trim().min(1).max(40).default('1.0.1'),
   agyCliVersion: z.string().trim().max(40).nullable().optional(),
+  publicKeyJwk: EcP256PublicKeyJwkSchema,
+});
+
+export const SyncDisconnectPayloadSchema = z.object({
+  externalIdentityKeys: z.array(OpaqueExternalIdentitySchema).min(1).max(100),
+});
+
+export const DeviceRotateTokenSchema = z.object({
+  publicKeyJwk: EcP256PublicKeyJwkSchema.optional(),
 });
 
 export const DeviceUpdateSchema = z.object({

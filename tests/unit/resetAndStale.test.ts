@@ -24,7 +24,7 @@ describe('Reset time, timezone, stale detection, and backoff math', () => {
     const nowMs = Date.parse('2026-12-05T10:30:00Z');
     expect(formatCountdownVi('2026-12-05T13:45:00Z', nowMs)).toBe('Còn 3 giờ 15 phút');
     expect(formatCountdownVi('2026-12-10T10:30:00Z', nowMs)).toBe('Còn 5 ngày');
-    expect(formatCountdownVi('2026-12-05T09:00:00Z', nowMs)).toBe('Đã đến hạn reset');
+    expect(formatCountdownVi('2026-12-05T09:00:00Z', nowMs)).toBe('Đã qua mốc reset (chờ đồng bộ mới)');
     expect(formatCountdownVi(null, nowMs)).toBe('Chưa kích hoạt chu kỳ');
   });
 
