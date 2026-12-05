@@ -3,17 +3,15 @@
 ## 1. Cách mở AI Cockpit
 Bạn có thể mở trực tiếp tại địa chỉ web của AI Cockpit trên máy tính, iPhone hoặc Android, hoặc mở mục **AI Cockpit** ngay trong thanh điều hướng của LifeHub.
 
-## 2. Cách thêm tài khoản Gmail
-1. Mở **AI Cockpit Companion** từ khay hệ thống Windows (hoặc Start Menu). Ứng dụng tự phát hiện `agy.exe` nếu đã cài sẵn; nếu chưa, nhấn liên kết cài đặt Antigravity CLI chính thức ngay dưới thanh trạng thái.
-2. Nhấn **Thêm tài khoản Google...** và đặt tên gợi nhớ (ví dụ: Ultra Chính, Pro Phụ 1).
-3. Trình duyệt mặc định sẽ mở màn hình đăng nhập Google chính thức của `agy.exe`. Hãy chọn tài khoản Gmail bạn muốn thêm và cấp quyền.
-4. Nếu hoàn tất thành công (và không trùng với hồ sơ đã có), Companion lưu phiên cục bộ bằng Windows DPAPI và đồng bộ hạn mức lên dashboard sau vài giây. Nếu bạn hủy giữa chừng, không có hồ sơ rác nào bị tạo thêm.
+## 2. Cách thêm tài khoản Google (Chế độ an toàn mặc định v1.0.2)
+1. **Cách khuyến nghị (CLI nguyên bản + OS Keyring chính thức)**: Mở **AI Cockpit Companion** từ khay hệ thống Windows, nhấn **Thêm hồ sơ OS Keyring chính thức...**, đặt tên gợi nhớ rồi chạy `agy auth login` nếu máy chưa đăng nhập Google trong Antigravity CLI. Companion chạy `agy.exe usage --json` trực tiếp trên kho credential chính thức của Google và không trích xuất hay lưu lại file token OAuth.
+2. **Cách thủ công cho nhiều tài khoản (5 đến 10+ tài khoản)**: Trên web AI Cockpit (hoặc mục **AI Cockpit** trong LifeHub), nhấn **Thêm tài khoản** để tạo mục theo dõi mới, sau đó cập nhật phần trăm còn lại (`5 giờ`, `Tuần`), gói dịch vụ và hạn mức bằng nút **Nhập snapshot thủ công** sau khi kiểm tra tài khoản tương ứng bằng CLI chính thức hoặc giao diện Google.
 
-## 3. Cách thêm nhiều tài khoản (5 đến 10+ tài khoản)
-Lặp lại bước **Thêm tài khoản Google...** cho từng tài khoản. Mỗi tài khoản được giữ trong một hồ sơ tách biệt nên không làm mất đăng nhập của tài khoản trước đó và không ảnh hưởng tới tài khoản đang mở trong Antigravity IDE.
+## 3. Cách theo dõi nhiều tài khoản an toàn
+Do Google chưa xác nhận hỗ trợ chính thức cho việc đọc và lưu lại file token OAuth nhiều hồ sơ (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE`), chế độ đa hồ sơ file thử nghiệm được **tắt mặc định** kể từ bản `v1.0.2`. Bạn nên dùng tối đa 1 hồ sơ đồng bộ tự động gắn với OS Keyring chính thức trên Windows Companion và cập nhật các tài khoản còn lại bằng **Nhập snapshot thủ công** để tuân thủ chặt chẽ điều khoản dịch vụ.
 
-## 4. Có cần đăng nhập lại hoặc lo ghi đè nhầm tài khoản?
-Không. Cả phiên đăng nhập web (30 ngày) và token từng tài khoản trên Windows Companion đều tự duy trì và tự làm mới khi còn hiệu lực. Khi nhấn **Xác thực lại**, Companion staging phiên đăng nhập mới trong thư mục tách biệt trước khi ghi đè nên luôn giữ nguyên credential cũ nếu bạn hủy, đồng thời chặn ghi đè nếu bạn vô tình chọn nhầm một Gmail khác.
+## 4. Xác nhận danh tính và bảo vệ chống ghi đè nhầm
+Cả phiên đăng nhập web (30 ngày) và kho credential chính thức của `agy.exe` đều tự duy trì khi còn hiệu lực. Khi cập nhật hoặc xác thực lại, hệ thống kiểm tra danh tính theo 3 trạng thái (`Match`, `Mismatch`, `Unknown`): mọi trường hợp lệch tài khoản (`Mismatch`) đều bị chặn tự động, và mọi trường hợp thiếu dữ liệu đối chiếu hoặc chưa xác minh chữ ký (`Unknown` / `Unverified`) đều giữ nguyên cấu hình cũ và yêu cầu bạn xác nhận tường minh trước khi lưu.
 
 ## 5. Cách xem quota và giờ reset
 Mở **Tổng quan** hoặc **Tài khoản** để xem đồng thời nhiều tài khoản với thanh phần trăm còn lại cho từng nhóm mô hình (`5 giờ` và `Tuần`), số dư `Google AI Credits` tách riêng và giờ reset đã quy đổi sang giờ Việt Nam kèm bộ đếm ngược.

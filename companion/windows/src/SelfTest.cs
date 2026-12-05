@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Security.Principal;
 using System.Text;
+using System.Threading;
 
 namespace AICockpitCompanion
 {
@@ -64,23 +65,35 @@ namespace AICockpitCompanion
                     return 1;
                 }
 
-                // 5. Account identity integrity: JWT sub extraction, wrong Gmail mismatch, Workspace email change same sub, duplicate detection
+                // 5. Audit #2 Regression: Unverified JWT MUST NOT be marked CryptographicallyVerified; 3-state Match/Mismatch/Unknown
                 string fakeJwtHeader = SecurityHelper.Base64UrlEncode(Encoding.UTF8.GetBytes("{\"alg\":\"RS256\"}"));
                 string fakeJwtPayloadA = SecurityHelper.Base64UrlEncode(Encoding.UTF8.GetBytes("{\"sub\":\"10001\",\"email\":\"alpha@example.invalid\"}"));
                 string fakeJwtPayloadB = SecurityHelper.Base64UrlEncode(Encoding.UTF8.GetBytes("{\"sub\":\"20002\",\"email\":\"beta@example.invalid\"}"));
+                string fakeJwtPayloadNoSub = SecurityHelper.Base64UrlEncode(Encoding.UTF8.GetBytes("{\"email\":\"alpha@example.invalid\"}"));
                 string fakeJwtPayloadRenamedA = SecurityHelper.Base64UrlEncode(Encoding.UTF8.GetBytes("{\"sub\":\"10001\",\"email\":\"alpha-renamed@example.invalid\"}"));
 
                 byte[] tokenA = Encoding.UTF8.GetBytes("{\"id_token\":\"" + fakeJwtHeader + "." + fakeJwtPayloadA + ".sig\"}");
                 byte[] tokenB = Encoding.UTF8.GetBytes("{\"id_token\":\"" + fakeJwtHeader + "." + fakeJwtPayloadB + ".sig\"}");
+                byte[] tokenNoSub = Encoding.UTF8.GetBytes("{\"id_token\":\"" + fakeJwtHeader + "." + fakeJwtPayloadNoSub + ".sig\"}");
                 byte[] tokenRenamedA = Encoding.UTF8.GetBytes("{\"id_token\":\"" + fakeJwtHeader + "." + fakeJwtPayloadRenamedA + ".sig\"}");
+                byte[] tokenNoIdentity = Encoding.UTF8.GetBytes("{\"access_token\":\"ya29.opaque_only\"}");
 
                 var idA = AgyRunner.ExtractIdentityFromTokenAndLog(tokenA, null);
                 var idB = AgyRunner.ExtractIdentityFromTokenAndLog(tokenB, null);
+                var idNoSub = AgyRunner.ExtractIdentityFromTokenAndLog(tokenNoSub, null);
                 var idRenamedA = AgyRunner.ExtractIdentityFromTokenAndLog(tokenRenamedA, null);
+                var idEmpty = AgyRunner.ExtractIdentityFromTokenAndLog(tokenNoIdentity, null);
 
-                if (!idA.IsVerified || idA.SubjectId != "10001" || idA.Source != "id_token_jwt")
+                if (idA.VerificationLevel != IdentityVerificationLevel.Unverified ||
+                    idA.Source != "id_token_jwt_unverified" ||
+                    idA.SubjectId != "10001")
                 {
-                    Console.Error.WriteLine("FAIL: Verified JWT subject extraction failed");
+                    Console.Error.WriteLine("FAIL: Base64-decoded JWT without signature check must be Unverified");
+                    return 1;
+                }
+                if (idEmpty.VerificationLevel != IdentityVerificationLevel.None || idEmpty.Source != "none")
+                {
+                    Console.Error.WriteLine("FAIL: Empty identity extraction state mismatch");
                     return 1;
                 }
 
@@ -89,36 +102,136 @@ namespace AICockpitCompanion
                     ProfileId = "pA",
                     ExternalIdentityKey = ConfigStore.GenerateOpaqueExternalKey(),
                     DisplayName = "Account A",
-                    VerifiedSubjectId = idA.SubjectId,
+                    BoundSubjectId = idA.SubjectId,
+                    IdentityVerificationState = "unverified",
                     ShareEmailToCloud = false
                 };
                 ConfigStore.SetBoundEmail(profileA, idA.Email);
 
-                string mismatchReason;
-                if (AgyRunner.CheckIdentityMatch(profileA, idB, out mismatchReason))
+                var profileEmpty = new LocalAccountProfile
                 {
-                    Console.Error.WriteLine("FAIL: Wrong Gmail/sub was not rejected");
+                    ProfileId = "pEmpty",
+                    ExternalIdentityKey = ConfigStore.GenerateOpaqueExternalKey(),
+                    DisplayName = "Empty Bound"
+                };
+
+                string detailReason;
+                // 5a. Wrong sub/email -> Mismatch
+                if (AgyRunner.CheckIdentityMatch(profileA, idB, out detailReason) != IdentityMatchResult.Mismatch)
+                {
+                    Console.Error.WriteLine("FAIL: Wrong Gmail/sub must return Mismatch");
                     return 1;
                 }
-                if (!AgyRunner.CheckIdentityMatch(profileA, idRenamedA, out mismatchReason))
+                // 5b. Missing observed subject when expectedSub is bound -> Unknown (NEVER Match!)
+                if (AgyRunner.CheckIdentityMatch(profileA, idNoSub, out detailReason) != IdentityMatchResult.Unknown)
                 {
-                    Console.Error.WriteLine("FAIL: Workspace email change on same verified sub should match");
+                    Console.Error.WriteLine("FAIL: Missing subject when BoundSubjectId exists must return Unknown");
                     return 1;
                 }
-                if (AgyRunner.FindDuplicateProfile(new List<LocalAccountProfile> { profileA }, idB, null) != null ||
-                    AgyRunner.FindDuplicateProfile(new List<LocalAccountProfile> { profileA }, idA, null) == null)
+                // 5c. Missing observed identity completely -> Unknown (NEVER Match!)
+                if (AgyRunner.CheckIdentityMatch(profileA, idEmpty, out detailReason) != IdentityMatchResult.Unknown)
                 {
-                    Console.Error.WriteLine("FAIL: Duplicate profile detection mismatch");
+                    Console.Error.WriteLine("FAIL: Missing observed identity must return Unknown");
+                    return 1;
+                }
+                // 5d. Profile with no bound identity -> Unknown (NEVER Match!)
+                if (AgyRunner.CheckIdentityMatch(profileEmpty, idA, out detailReason) != IdentityMatchResult.Unknown)
+                {
+                    Console.Error.WriteLine("FAIL: Unbound profile check must return Unknown");
+                    return 1;
+                }
+                // 5e. Unverified email change on same sub -> Mismatch (since JWT is not CryptographicallyVerified)
+                if (AgyRunner.CheckIdentityMatch(profileA, idRenamedA, out detailReason) != IdentityMatchResult.Mismatch)
+                {
+                    Console.Error.WriteLine("FAIL: Email change without cryptographic JWT verification must return Mismatch");
+                    return 1;
+                }
+                // 5f. Matching email-only profile without observed email -> Unknown
+                var profileEmailOnly = new LocalAccountProfile { ProfileId = "pEmail", DisplayName = "Email Only" };
+                ConfigStore.SetBoundEmail(profileEmailOnly, "alpha@example.invalid");
+                if (AgyRunner.CheckIdentityMatch(profileEmailOnly, idEmpty, out detailReason) != IdentityMatchResult.Unknown)
+                {
+                    Console.Error.WriteLine("FAIL: Missing email for email-bound profile must return Unknown");
+                    return 1;
+                }
+                // 5g. Matching both sub & email -> Match, and Reauth policy still requires user confirmation because Unverified
+                if (AgyRunner.CheckIdentityMatch(profileA, idA, out detailReason) != IdentityMatchResult.Match)
+                {
+                    Console.Error.WriteLine("FAIL: Exact subject+email match expected Match");
                     return 1;
                 }
 
-                // 6. Email privacy: legacy agy-email: key auto-migration removes email from ExternalIdentityKey
+                // 5h. EvaluateReauthCommitPolicy: wrong account reauth must block overwrite and keep existing DPAPI token intact
+                var profileB = new LocalAccountProfile
+                {
+                    ProfileId = "pB",
+                    ExternalIdentityKey = ConfigStore.GenerateOpaqueExternalKey(),
+                    DisplayName = "Account B",
+                    BoundSubjectId = idB.SubjectId
+                };
+                IdentityMatchResult polRes;
+                LocalAccountProfile polDup;
+                bool polConfirm;
+                string polReason;
+                bool canCommitWrong = AgyRunner.EvaluateReauthCommitPolicy(
+                    profileA, idB, new List<LocalAccountProfile> { profileA, profileB },
+                    out polRes, out polDup, out polConfirm, out polReason);
+                if (canCommitWrong || polRes != IdentityMatchResult.Mismatch || polDup == null || polDup.ProfileId != "pB")
+                {
+                    Console.Error.WriteLine("FAIL: Wrong-account reauth policy did not block overwrite or locate duplicate");
+                    return 1;
+                }
+
+                bool canCommitUnknown = AgyRunner.EvaluateReauthCommitPolicy(
+                    profileA, idNoSub, new List<LocalAccountProfile> { profileA, profileB },
+                    out polRes, out polDup, out polConfirm, out polReason);
+                if (canCommitUnknown || polRes != IdentityMatchResult.Unknown || !polConfirm)
+                {
+                    Console.Error.WriteLine("FAIL: Unknown-identity reauth policy must require user confirmation and block auto-commit");
+                    return 1;
+                }
+
+                bool canCommitUnverifiedMatch = AgyRunner.EvaluateReauthCommitPolicy(
+                    profileA, idA, new List<LocalAccountProfile> { profileA, profileB },
+                    out polRes, out polDup, out polConfirm, out polReason);
+                if (!canCommitUnverifiedMatch || polRes != IdentityMatchResult.Match || !polConfirm)
+                {
+                    Console.Error.WriteLine("FAIL: Unverified JWT match must still require user confirmation");
+                    return 1;
+                }
+
+                // 6. Safe-mode defaults compliance: experimental file-profile mode & /credits query MUST be OFF by default
+                var safeDefaultCfg = new CompanionConfig();
+                if (safeDefaultCfg.ExperimentalMultiProfileEnabled || safeDefaultCfg.EnableCreditsQuery)
+                {
+                    Console.Error.WriteLine("FAIL: Safe default flags must start disabled");
+                    return 1;
+                }
+                var nonKeyringProfile = new LocalAccountProfile
+                {
+                    ProfileId = "p1",
+                    UseOsKeyring = false,
+                    DisplayName = "Secondary Profile"
+                };
+                var safeModeOutcome = AgyRunner.QueryProfile("C:\\nonexistent\\agy.exe", nonKeyringProfile, false, false, false, CancellationToken.None);
+                // Check when agy.exe exists too by passing CurrentProcess exe path as dummy existing file
+                string selfExe = System.Reflection.Assembly.GetExecutingAssembly().Location;
+                var safeModeBlockedOutcome = AgyRunner.QueryProfile(selfExe, nonKeyringProfile, false, false, false, CancellationToken.None);
+                if (safeModeBlockedOutcome.ErrorCode != "EXPERIMENTAL_MODE_DISABLED" || safeModeBlockedOutcome.ConnectionStatus != "offline")
+                {
+                    Console.Error.WriteLine("FAIL: Non-OS-keyring profile must not run experimental file storage when disabled");
+                    return 1;
+                }
+
+                // 7. Email privacy: legacy agy-email: key & VerifiedSubjectId migration
                 var legacyCfg = new CompanionConfig();
                 legacyCfg.Accounts.Add(new LocalAccountProfile
                 {
                     ProfileId = "legacy-p1",
                     ExternalIdentityKey = "agy-email:private-fixture@example.invalid",
                     EmailHint = "private-fixture@example.invalid",
+                    VerifiedSubjectId = "legacy-sub-123",
+                    IdentitySource = "id_token_jwt",
                     ShareEmailToCloud = false
                 });
                 ConfigStore.Save(legacyCfg);
@@ -126,13 +239,16 @@ namespace AICockpitCompanion
                 if (reloadedCfg.Accounts[0].ExternalIdentityKey.Contains("@") ||
                     reloadedCfg.Accounts[0].LegacyExternalIdentityKey != "agy-email:private-fixture@example.invalid" ||
                     !string.IsNullOrEmpty(reloadedCfg.Accounts[0].EmailHint) ||
+                    reloadedCfg.Accounts[0].BoundSubjectId != "legacy-sub-123" ||
+                    reloadedCfg.Accounts[0].IdentitySource != "id_token_jwt_unverified" ||
+                    reloadedCfg.Accounts[0].IdentityVerificationState != "unverified" ||
                     ConfigStore.GetDecryptedBoundEmail(reloadedCfg.Accounts[0]) != "private-fixture@example.invalid")
                 {
-                    Console.Error.WriteLine("FAIL: Legacy email identity key migration failed");
+                    Console.Error.WriteLine("FAIL: Legacy email/identity migration failed");
                     return 1;
                 }
 
-                // 7. Transport security URL validation
+                // 8. Transport security URL validation
                 Uri okUri, customUri, badUri;
                 bool isCustom;
                 string urlErr;
@@ -157,7 +273,7 @@ namespace AICockpitCompanion
                     return 1;
                 }
 
-                // 8. ECDSA P-256 key generation + canonical request signing + verification
+                // 9. ECDSA P-256 key generation + canonical request signing + verification
                 string protSigning;
                 Dictionary<string, string> pubJwk;
                 SecurityHelper.GenerateP256KeyPair(out protSigning, out pubJwk);
@@ -170,7 +286,7 @@ namespace AICockpitCompanion
                     return 1;
                 }
 
-                // 9. Parse agy usage edge cases (0%, 100%, unknown, disabled, 1970-01-01 sentinel, paid tier) & /credits circuit breaker
+                // 10. Parse agy usage edge cases (0%, 100%, unknown, disabled, 1970-01-01 sentinel, paid tier) & /credits circuit breaker
                 string sampleUsage = @"{
                   ""status"":""SUCCESS"",
                   ""command"":{""name"":""usage"",""data"":{""groups"":[
@@ -196,7 +312,7 @@ namespace AICockpitCompanion
                     return 1;
                 }
 
-                // 10. Backoff monotonicity
+                // 11. Backoff monotonicity
                 if (SyncClient.ComputeBackoffSeconds(0) >= SyncClient.ComputeBackoffSeconds(3))
                 {
                     Console.Error.WriteLine("FAIL: Backoff did not increase");
@@ -204,7 +320,7 @@ namespace AICockpitCompanion
                 }
 
                 string agyPath = AgyRunner.FindAgyExecutable(null);
-                Console.WriteLine("SELF_TEST_OK v1.0.1 acl=pass dpapi=pass atomic=pass crash_recovery=pass identity=pass privacy=pass transport=pass p256=pass parser=pass backoff=pass agy_detected=" + (!string.IsNullOrEmpty(agyPath)));
+                Console.WriteLine("SELF_TEST_OK v1.0.2 acl=pass dpapi=pass atomic=pass crash_recovery=pass identity_3state=pass safe_defaults=pass privacy=pass transport=pass p256=pass parser=pass backoff=pass agy_detected=" + (!string.IsNullOrEmpty(agyPath)));
                 return 0;
             }
             catch (Exception ex)

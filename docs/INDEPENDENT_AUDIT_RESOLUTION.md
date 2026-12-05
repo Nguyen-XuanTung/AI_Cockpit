@@ -102,6 +102,24 @@ Tài liệu này ghi nhận chi tiết từng phát hiện từ cuộc kiểm to
 - Thống nhất định dạng mã ghép nối `WIN-XXXXX-XXXXX` kèm nút sao chép một chạm trong cả `ConnectionsPage.tsx` (AI Cockpit), `AiCockpitPage.tsx` (LifeHub), `ManagerForm.cs` và tài liệu hướng dẫn.
 - Kiểm thử Playwright E2E trên 5 kích thước `375x812`, `390x844`, `768x1024`, `1366x768`, `1920x1080` ở cả **light mode** và **dark mode**, với `0`, `1`, `5`, `10` và `20` tài khoản fixture trên cả AI Cockpit và LifeHub: 0 tràn ngang, 0 lỗi console.
 
-## 3. Các vấn đề chưa thể tự động xác minh trước khi người dùng thao tác
+## 3. Khắc phục kiểm toán độc lập lần 2 (v1.0.2)
 
-- **REAL ACCOUNT MULTI-ACCOUNT VERIFIED**: Trợ lý không tự ý đăng nhập các tài khoản Google cá nhân của bạn, không yêu cầu mật khẩu và không vượt qua MFA. Việc chạy chu kỳ đồng bộ đầy đủ với 5 đến 10 tài khoản thật qua trình duyệt chính thức đang ở trạng thái **USER ACTION REQUIRED**.
+Cuộc kiểm toán độc lập lần hai chỉ ra ba điểm cần xử lý triệt để:
+
+1. **Giải mã JWT payload chưa xác minh chữ ký (`ExtractIdentityFromTokenAndLog`)**:
+   - **Vấn đề cũ**: Giải mã payload Base64Url của `id_token` và gắn `IsVerified = true` khi thấy trường `sub`, dù chưa xác minh chữ ký JWKS, `iss`, `aud` hay `exp`.
+   - **Khắc phục v1.0.2**: Tách rõ cấp độ xác minh (`IdentityVerificationLevel`: `None`, `Unverified`, `CliProvided`, `UserConfirmed`, `CryptographicallyVerified`). Giải mã payload JWT khi chưa có xác minh chữ ký JWKS/iss/aud luôn gắn `VerificationLevel = IdentityVerificationLevel.Unverified` và `Source = "id_token_jwt_unverified"` (`"token_json_unverified"` hoặc `"cli_log_unverified"` cho các nguồn chưa xác minh khác), tuyệt đối không tuyên bố JWT đã xác minh bằng mật mã.
+2. **Đối chiếu danh tính mặc định `true` khi thiếu dữ liệu (`CheckIdentityMatch`)**:
+   - **Vấn đề cũ**: Trả về `true` ngay cả khi thiếu dữ liệu để đối chiếu.
+   - **Khắc phục v1.0.2**: Chuyển sang enum 3 trạng thái `IdentityMatchResult` (`Match`, `Mismatch`, `Unknown`). Khi thiếu `BoundSubjectId`, thiếu danh tính quan sát được hoặc có `BoundSubjectId` mà lần đọc mới thiếu `SubjectId`, hàm trả `Unknown`. Khi sai `sub`, sai email hoặc email chưa xác minh bị đổi, trả `Mismatch`. `EvaluateReauthCommitPolicy` và `QueryProfile` chặn ghi đè credential và chặn nạp lịch sử quota (`IDENTITY_MISMATCH`, `IDENTITY_UNKNOWN`) nếu chưa được người dùng xác nhận tường minh (`user_confirmed`).
+3. **Chế độ an toàn mặc định và rà soát điều khoản Antigravity mới nhất (`https://antigravity.google/terms`, `https://antigravity.google/docs/faq`)**:
+   - Tài liệu chính thức của Antigravity xác nhận việc dùng CLI nguyên bản ở chế độ headless/ACP và đọc quota (`usage`), đồng thời nghiêm cấm trích xuất hoặc sử dụng token/credential OAuth trong phần mềm bên thứ ba ngoài runtime chính thức hoặc biến runtime thành proxy/chia sẻ suất dùng.
+   - Tài liệu công khai chính thức (`install.md`, `headless.md`, `reference.md`, `usage.md`, `credits.md`, `faq`) **không xác nhận hỗ trợ chính thức** cho `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` hay việc đọc và lưu lại file token OAuth nhiều hồ sơ. Việc đăng nhập thành công không được coi là bằng chứng tuân thủ điều khoản.
+   - **Mặc định an toàn v1.0.2**: Tắt mặc định chế độ đa hồ sơ file (`ExperimentalMultiProfileEnabled = false`) và tắt mặc định truy vấn `/credits` (`EnableCreditsQuery = false`). Companion mặc định chỉ chạy lệnh chính thức `agy.exe usage --json` sử dụng kho credential OS Keyring của Google, không đọc hay trích xuất file token OAuth. Nhiều tài khoản Google được theo dõi qua nhập snapshot thủ công trên dashboard hoặc quy trình CLI chính thức. Cờ `--enable-experimental-file-profiles` chỉ tồn tại dưới dạng opt-in tường minh ngoài cấu hình mặc định.
+- **Bằng chứng v1.0.2**:
+  - `SelfTest.cs` (`11/11` kiểm tra đạt): bổ sung `identity_3state` (JWT chưa xác minh không được gắn `CryptographicallyVerified`, thiếu `sub`/`email` trả `Unknown`, lệch `sub`/`email` trả `Mismatch`, chặn commit tự động) và `safe_defaults` (`ExperimentalMultiProfileEnabled == false`, `EnableCreditsQuery == false`, `QueryProfile` chặn hồ sơ file khi ở chế độ an toàn).
+
+## 4. Các vấn đề chưa thể tự động xác minh trước khi người dùng thao tác
+
+- **REAL ACCOUNT MULTI-ACCOUNT VERIFIED**: Trợ lý không tự ý đăng nhập các tài khoản Google cá nhân của bạn, không yêu cầu mật khẩu và không vượt qua MFA. Việc chạy đồng bộ tài khoản thật trên OS Keyring (và/hoặc nhập snapshot thủ công cho 5 đến 10 tài khoản) đang ở trạng thái **USER ACTION REQUIRED**.
+- **Hỗ trợ chính thức từ Google cho đa hồ sơ file token**: Hiện chưa được Google xác nhận hỗ trợ chính thức trong điều khoản hoặc tài liệu công khai, vì vậy không bật mặc định trong `v1.0.2`.

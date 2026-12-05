@@ -18,17 +18,19 @@ namespace AICockpitCompanion
         private Button _revokeBtn;
         private CheckBox _startupCheck;
         private CheckBox _pauseCheck;
+        private CheckBox _creditsCheck;
         private ListView _accountsList;
         private Button _addAccBtn;
         private Button _reauthBtn;
         private Button _removeBtn;
         private LinkLabel _installAgyLink;
+        private Label _safeModeLabel;
         private Label _footerLabel;
 
         public ManagerForm(TrayAppContext app)
         {
             _app = app;
-            Text = "AI Cockpit Companion v1.0.1";
+            Text = "AI Cockpit Companion v1.0.2";
             Width = 800;
             Height = 540;
             MinimumSize = new Size(660, 460);
@@ -89,6 +91,8 @@ namespace AICockpitCompanion
             _startupCheck.CheckedChanged += (s, e) => SetWindowsStartup(_startupCheck.Checked);
             _pauseCheck = new CheckBox { Text = "Tạm dừng đồng bộ tự động", AutoSize = true };
             _pauseCheck.CheckedChanged += (s, e) => { _app.SetPaused(_pauseCheck.Checked); RefreshUi(); };
+            _creditsCheck = new CheckBox { Text = "Truy vấn AI Credits (/credits)", AutoSize = true };
+            _creditsCheck.CheckedChanged += (s, e) => { _app.SetEnableCreditsQuery(_creditsCheck.Checked); RefreshUi(); };
 
             var syncNowBtn = new Button { Text = "Đồng bộ ngay", AutoSize = true };
             syncNowBtn.Click += (s, e) => Task.Run(() => _app.TriggerSyncNow(true));
@@ -96,14 +100,23 @@ namespace AICockpitCompanion
             var openDashBtn = new Button { Text = "Mở Dashboard", AutoSize = true };
             openDashBtn.Click += (s, e) => _app.OpenDashboard();
 
-            opts.Controls.AddRange(new Control[] { _startupCheck, _pauseCheck, syncNowBtn, openDashBtn });
+            opts.Controls.AddRange(new Control[] { _startupCheck, _pauseCheck, _creditsCheck, syncNowBtn, openDashBtn });
             root.Controls.Add(opts, 0, 1);
 
             // 3. Accounts panel
             var accGroup = new GroupBox { Text = "Tài khoản Google Antigravity trên máy", Dock = DockStyle.Fill, Padding = new Padding(10) };
-            var accLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
+            var accLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
+            accLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             accLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             accLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            _safeModeLabel = new Label
+            {
+                AutoSize = true,
+                ForeColor = Color.DimGray,
+                Padding = new Padding(0, 0, 0, 6)
+            };
+            accLayout.Controls.Add(_safeModeLabel, 0, 0);
 
             _accountsList = new ListView
             {
@@ -116,7 +129,7 @@ namespace AICockpitCompanion
             _accountsList.Columns.Add("Chế độ", 110);
             _accountsList.Columns.Add("Trạng thái", 120);
             _accountsList.Columns.Add("Hạn mức gần nhất", 310);
-            accLayout.Controls.Add(_accountsList, 0, 0);
+            accLayout.Controls.Add(_accountsList, 0, 1);
 
             var accActions = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(0, 6, 0, 0) };
             _addAccBtn = new Button { Text = "Thêm tài khoản Google...", AutoSize = true };
@@ -127,7 +140,7 @@ namespace AICockpitCompanion
             _removeBtn.Click += (s, e) => DoRemoveSelected();
 
             accActions.Controls.AddRange(new Control[] { _addAccBtn, _reauthBtn, _removeBtn });
-            accLayout.Controls.Add(accActions, 0, 1);
+            accLayout.Controls.Add(accActions, 0, 2);
             accGroup.Controls.Add(accLayout);
             root.Controls.Add(accGroup, 0, 2);
 
@@ -166,7 +179,12 @@ namespace AICockpitCompanion
                 ? SyncClient.ProductionApiUrl
                 : cfgSnapshot.ApiBaseUrl;
             _pauseCheck.Checked = cfgSnapshot.Paused;
+            _creditsCheck.Checked = cfgSnapshot.EnableCreditsQuery && !cfgSnapshot.DisableCreditsQuery;
+            _creditsCheck.Enabled = !cfgSnapshot.DisableCreditsQuery;
             _startupCheck.Checked = IsWindowsStartupEnabled();
+            _safeModeLabel.Text = cfgSnapshot.ExperimentalMultiProfileEnabled
+                ? "Cảnh báo: Chế độ đa hồ sơ dùng AGY_CLI_FORCE_FILE_TOKEN_STORAGE đang bật (--enable-experimental-file-profiles)."
+                : "Chế độ an toàn mặc định: chỉ dùng agy.exe usage --json qua OS Keyring chính thức của Google (không đọc token OAuth). Các tài khoản khác theo dõi qua CLI hoặc nhập thủ công trên web.";
 
             bool paired = !string.IsNullOrEmpty(cfgSnapshot.DeviceId);
             _revokeBtn.Enabled = paired;
@@ -301,7 +319,22 @@ namespace AICockpitCompanion
         private void DoAddAccount()
         {
             string agyOverride;
-            lock (_app.ConfigLock) { agyOverride = _app.Config.AgyPathOverride; }
+            bool experimentalMode;
+            lock (_app.ConfigLock)
+            {
+                agyOverride = _app.Config.AgyPathOverride;
+                experimentalMode = _app.Config.ExperimentalMultiProfileEnabled;
+            }
+            if (!experimentalMode)
+            {
+                MessageBox.Show(
+                    "Chế độ an toàn mặc định đang được bật.\n\nGoogle hiện chưa công bố tài liệu chính thức xác nhận hỗ trợ đa hồ sơ qua biến AGY_CLI_FORCE_FILE_TOKEN_STORAGE hoặc tách token OAuth thành file.\n\nĐể tuân thủ điều khoản dịch vụ, Companion mặc định chỉ đồng bộ tài khoản đang đăng nhập trong OS Keyring chính thức của Google qua agy.exe usage --json.\n\nVới các tài khoản Google bổ sung, bạn có thể:\n1. Tạo hồ sơ trên Web Dashboard hoặc LifeHub để theo dõi và nhập snapshot thủ công.\n2. Hoặc chủ động chạy Companion kèm cờ --enable-experimental-file-profiles nếu tự chịu trách nhiệm thử nghiệm.",
+                    "Chế độ an toàn mặc định",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information
+                );
+                return;
+            }
             string agyPath = AgyRunner.FindAgyExecutable(agyOverride);
             if (string.IsNullOrEmpty(agyPath))
             {
@@ -345,13 +378,24 @@ namespace AICockpitCompanion
                         }
                     }
 
-                    if (staged.Identity == null || !staged.Identity.IsVerified)
+                    if (staged.Identity == null || staged.Identity.VerificationLevel != IdentityVerificationLevel.CryptographicallyVerified)
                     {
-                        string hintNote = (staged.Identity != null && !string.IsNullOrEmpty(staged.Identity.Email))
-                            ? "Nhật ký CLI tạm ghi nhận gợi ý email: " + staged.Identity.Email + " (chưa có mã định danh `sub` xác thực)."
-                            : "Antigravity CLI không trả về mã định danh tài khoản (`sub` hoặc email).";
+                        string hintDetail;
+                        if (staged.Identity != null && !string.IsNullOrEmpty(staged.Identity.Email))
+                        {
+                            hintDetail = "Định danh đọc từ CLI (" + staged.Identity.Source + "): " + staged.Identity.Email + " (chưa xác minh chữ ký mật mã).";
+                        }
+                        else if (staged.Identity != null && !string.IsNullOrEmpty(staged.Identity.SubjectId))
+                        {
+                            hintDetail = "Định danh đọc từ CLI (" + staged.Identity.Source + ") có mã subject nhưng chưa có email và chưa xác minh chữ ký JWT.";
+                        }
+                        else
+                        {
+                            hintDetail = "Antigravity CLI không trả về thông tin định danh tài khoản.";
+                        }
+
                         var confirmUnverified = MessageBox.Show(
-                            hintNote + "\n\nBạn có xác nhận vừa đăng nhập đúng tài khoản Google muốn gắn cho \"" + cleanLabel + "\" không?",
+                            hintDetail + "\n\nBạn có tự xác nhận vừa đăng nhập đúng tài khoản Google muốn gắn cho \"" + cleanLabel + "\" không?",
                             "Xác nhận liên kết tài khoản",
                             MessageBoxButtons.YesNo,
                             MessageBoxIcon.Question
@@ -371,8 +415,11 @@ namespace AICockpitCompanion
                         UseOsKeyring = false,
                         ShareEmailToCloud = false,
                         LastStatus = "connected",
-                        VerifiedSubjectId = staged.Identity != null ? (staged.Identity.SubjectId ?? string.Empty) : string.Empty,
-                        IdentitySource = staged.Identity != null ? (staged.Identity.Source ?? "none") : "none"
+                        BoundSubjectId = staged.Identity != null ? (staged.Identity.SubjectId ?? string.Empty) : string.Empty,
+                        IdentitySource = staged.Identity != null ? (staged.Identity.Source ?? "none") : "none",
+                        IdentityVerificationState = staged.Identity != null && staged.Identity.VerificationLevel == IdentityVerificationLevel.CryptographicallyVerified
+                            ? "cryptographically_verified"
+                            : "user_confirmed"
                     };
 
                     if (staged.Identity != null && !string.IsNullOrEmpty(staged.Identity.Email))
@@ -413,12 +460,25 @@ namespace AICockpitCompanion
             string profileId = Convert.ToString(_accountsList.SelectedItems[0].Tag);
             LocalAccountProfile targetProfile;
             string agyOverride;
+            bool experimentalMode;
             lock (_app.ConfigLock)
             {
                 targetProfile = _app.Config.Accounts.Find(a => a.ProfileId == profileId);
                 agyOverride = _app.Config.AgyPathOverride;
+                experimentalMode = _app.Config.ExperimentalMultiProfileEnabled;
             }
             if (targetProfile == null) return;
+
+            if (!targetProfile.UseOsKeyring && !experimentalMode)
+            {
+                MessageBox.Show(
+                    "Hồ sơ này dùng file token thử nghiệm nhưng Companion đang chạy ở chế độ an toàn mặc định. Sử dụng tài khoản OS Keyring chính thức hoặc khởi động Companion với --enable-experimental-file-profiles.",
+                    "Chế độ an toàn mặc định",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information
+                );
+                return;
+            }
 
             string agyPath = AgyRunner.FindAgyExecutable(agyOverride);
             if (string.IsNullOrEmpty(agyPath))
@@ -445,20 +505,30 @@ namespace AICockpitCompanion
 
                     if (!targetProfile.UseOsKeyring)
                     {
-                        string mismatchReason;
-                        bool matched = AgyRunner.CheckIdentityMatch(targetProfile, staged.Identity, out mismatchReason);
-                        if (!matched)
+                        IdentityMatchResult matchResult;
+                        LocalAccountProfile otherDup;
+                        bool requiresConfirm;
+                        string reason;
+                        bool allowedPolicy;
+                        lock (_app.ConfigLock)
                         {
-                            LocalAccountProfile otherDup;
-                            lock (_app.ConfigLock)
-                            {
-                                otherDup = AgyRunner.FindDuplicateProfile(_app.Config.Accounts, staged.Identity, targetProfile.ProfileId);
-                            }
+                            allowedPolicy = AgyRunner.EvaluateReauthCommitPolicy(
+                                targetProfile,
+                                staged.Identity,
+                                _app.Config.Accounts,
+                                out matchResult,
+                                out otherDup,
+                                out requiresConfirm,
+                                out reason
+                            );
+                        }
 
+                        if (matchResult == IdentityMatchResult.Mismatch)
+                        {
                             if (otherDup != null)
                             {
                                 MessageBox.Show(
-                                    mismatchReason + "\n\nTài khoản Google bạn vừa chọn thuộc về hồ sơ \"" + otherDup.DisplayName + "\".\nHệ thống đã chặn việc ghi đè nhằm bảo vệ lịch sử hạn mức của \"" + targetProfile.DisplayName + "\".",
+                                    reason + "\n\nTài khoản Google bạn vừa chọn thuộc về hồ sơ \"" + otherDup.DisplayName + "\".\nHệ thống đã chặn việc ghi đè nhằm bảo vệ lịch sử hạn mức của \"" + targetProfile.DisplayName + "\".",
                                     "Phát hiện sai tài khoản Google",
                                     MessageBoxButtons.OK,
                                     MessageBoxIcon.Error
@@ -468,8 +538,8 @@ namespace AICockpitCompanion
                             }
 
                             var choice = MessageBox.Show(
-                                mismatchReason + "\n\nĐể tránh trộn lẫn lịch sử hạn mức của hai tài khoản khác nhau, hệ thống không ghi đè vào \"" + targetProfile.DisplayName + "\".\n\nNhấn YES để thêm tài khoản vừa đăng nhập thành một hồ sơ mới riêng biệt.\nNhấn NO để hủy và giữ nguyên \"" + targetProfile.DisplayName + "\".",
-                                "Phát hiện thay đổi tài khoản Google",
+                                reason + "\n\nĐể tránh trộn lẫn lịch sử hạn mức của hai tài khoản khác nhau, hệ thống không tự ghi đè vào \"" + targetProfile.DisplayName + "\".\n\nNhấn YES để thêm tài khoản vừa đăng nhập thành một hồ sơ mới riêng biệt.\nNhấn NO để hủy và giữ nguyên \"" + targetProfile.DisplayName + "\".",
+                                "Phát hiện sai lệch tài khoản",
                                 MessageBoxButtons.YesNo,
                                 MessageBoxIcon.Warning,
                                 MessageBoxDefaultButton.Button2
@@ -488,8 +558,9 @@ namespace AICockpitCompanion
                                         UseOsKeyring = false,
                                         ShareEmailToCloud = false,
                                         LastStatus = "connected",
-                                        VerifiedSubjectId = staged.Identity != null ? (staged.Identity.SubjectId ?? string.Empty) : string.Empty,
-                                        IdentitySource = staged.Identity != null ? (staged.Identity.Source ?? "none") : "none"
+                                        BoundSubjectId = staged.Identity != null ? (staged.Identity.SubjectId ?? string.Empty) : string.Empty,
+                                        IdentitySource = staged.Identity != null ? (staged.Identity.Source ?? "none") : "none",
+                                        IdentityVerificationState = "user_confirmed"
                                     };
                                     if (staged.Identity != null && !string.IsNullOrEmpty(staged.Identity.Email))
                                     {
@@ -512,15 +583,16 @@ namespace AICockpitCompanion
                             return;
                         }
 
-                        if (staged.Identity != null && !staged.Identity.IsVerified)
+                        if (!allowedPolicy || requiresConfirm)
                         {
-                            var confirmUnverified = MessageBox.Show(
-                                "CLI không trả về `sub` định danh đã ký cho phiên đăng nhập này. Bạn có xác nhận vừa đăng nhập đúng tài khoản cho \"" + targetProfile.DisplayName + "\" không?",
-                                "Xác nhận xác thực lại",
+                            var confirmAction = MessageBox.Show(
+                                reason + "\n\nHệ thống không tự động ghi đè token hoặc lịch sử khi danh tính chưa thể xác nhận chắc chắn.\nBạn có xác nhận thủ công rằng bạn vừa đăng nhập đúng tài khoản cho \"" + targetProfile.DisplayName + "\" không?",
+                                matchResult == IdentityMatchResult.Unknown ? "Danh tính chưa xác định (Unknown)" : "Xác nhận danh tính chưa xác minh mật mã",
                                 MessageBoxButtons.YesNo,
-                                MessageBoxIcon.Question
+                                MessageBoxIcon.Warning,
+                                MessageBoxDefaultButton.Button2
                             );
-                            if (confirmUnverified != DialogResult.Yes)
+                            if (confirmAction != DialogResult.Yes)
                             {
                                 RefreshUi();
                                 return;
@@ -543,9 +615,10 @@ namespace AICockpitCompanion
                     {
                         targetProfile.LastStatus = "connected";
                         targetProfile.LastError = string.Empty;
+                        targetProfile.IdentityVerificationState = "user_confirmed";
                         if (staged.Identity != null)
                         {
-                            if (!string.IsNullOrEmpty(staged.Identity.SubjectId)) targetProfile.VerifiedSubjectId = staged.Identity.SubjectId;
+                            if (!string.IsNullOrEmpty(staged.Identity.SubjectId)) targetProfile.BoundSubjectId = staged.Identity.SubjectId;
                             if (!string.IsNullOrEmpty(staged.Identity.Email)) ConfigStore.SetBoundEmail(targetProfile, staged.Identity.Email);
                             if (!string.IsNullOrEmpty(staged.Identity.Source) && staged.Identity.Source != "none") targetProfile.IdentitySource = staged.Identity.Source;
                         }

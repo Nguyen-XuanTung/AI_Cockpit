@@ -18,6 +18,8 @@ namespace AICockpitCompanion
         public int PollIntervalSeconds { get; set; }
         public bool Paused { get; set; }
         public bool DisableCreditsQuery { get; set; }
+        public bool EnableCreditsQuery { get; set; }
+        public bool ExperimentalMultiProfileEnabled { get; set; }
         public bool AllowLocalhostHttp { get; set; }
         public string AgyPathOverride { get; set; }
         public string LastSyncAtUtc { get; set; }
@@ -35,6 +37,8 @@ namespace AICockpitCompanion
             PollIntervalSeconds = 900;
             Paused = false;
             DisableCreditsQuery = false;
+            EnableCreditsQuery = false;
+            ExperimentalMultiProfileEnabled = false;
             AllowLocalhostHttp = false;
             AgyPathOverride = string.Empty;
             LastSyncAtUtc = string.Empty;
@@ -48,9 +52,11 @@ namespace AICockpitCompanion
         public string ProfileId { get; set; }
         public string ExternalIdentityKey { get; set; }
         public string LegacyExternalIdentityKey { get; set; }
+        public string BoundSubjectId { get; set; }
         public string VerifiedSubjectId { get; set; }
         public string ProtectedBoundEmail { get; set; }
         public string IdentitySource { get; set; }
+        public string IdentityVerificationState { get; set; }
         public string DisplayName { get; set; }
         public string PlanTier { get; set; }
         public bool UseOsKeyring { get; set; }
@@ -67,9 +73,11 @@ namespace AICockpitCompanion
             ProfileId = string.Empty;
             ExternalIdentityKey = string.Empty;
             LegacyExternalIdentityKey = string.Empty;
+            BoundSubjectId = string.Empty;
             VerifiedSubjectId = string.Empty;
             ProtectedBoundEmail = string.Empty;
             IdentitySource = "none";
+            IdentityVerificationState = "none";
             DisplayName = string.Empty;
             PlanTier = "unknown";
             UseOsKeyring = false;
@@ -292,6 +300,30 @@ namespace AICockpitCompanion
 
             foreach (var acc in cfg.Accounts)
             {
+                if (!string.IsNullOrEmpty(acc.VerifiedSubjectId) && string.IsNullOrEmpty(acc.BoundSubjectId))
+                {
+                    acc.BoundSubjectId = acc.VerifiedSubjectId;
+                    acc.VerifiedSubjectId = string.Empty;
+                    changed = true;
+                }
+                if (acc.IdentitySource == "id_token_jwt")
+                {
+                    acc.IdentitySource = "id_token_jwt_unverified";
+                    acc.IdentityVerificationState = "unverified";
+                    changed = true;
+                }
+                else if (acc.IdentitySource == "token_json")
+                {
+                    acc.IdentitySource = "token_json_unverified";
+                    acc.IdentityVerificationState = "unverified";
+                    changed = true;
+                }
+                if (string.IsNullOrEmpty(acc.IdentityVerificationState) ||
+                    (acc.IdentityVerificationState == "none" && acc.IdentitySource != "none"))
+                {
+                    acc.IdentityVerificationState = (acc.IdentitySource == "none") ? "none" : "unverified";
+                    changed = true;
+                }
                 if (!string.IsNullOrEmpty(acc.EmailHint) && string.IsNullOrEmpty(acc.ProtectedBoundEmail))
                 {
                     acc.ProtectedBoundEmail = SecurityHelper.ProtectString(acc.EmailHint.Trim().ToLowerInvariant());

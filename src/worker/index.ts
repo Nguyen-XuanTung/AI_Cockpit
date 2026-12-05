@@ -26,7 +26,7 @@ async function routeApiRequest(request: Request, url: URL, env: Env): Promise<Re
     return jsonResponse({
       status: 'ok',
       service: 'ai-cockpit',
-      version: '1.0.1',
+      version: '1.0.2',
       apiVersion: 'v1',
       timestamp: new Date().toISOString(),
     });

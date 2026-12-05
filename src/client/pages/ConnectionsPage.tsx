@@ -101,18 +101,18 @@ export function ConnectionsPage() {
         ) : null}
 
         <div className="ac-subtle space-y-2.5 p-3.5 text-xs">
-          <div className="font-semibold text-[var(--text)]">Quy trình 4 bước (không cần dùng terminal hằng ngày):</div>
+          <div className="font-semibold text-[var(--text)]">Quy trình sử dụng an toàn (không cần dùng terminal hằng ngày):</div>
           <ol className="list-decimal pl-5 space-y-1 text-[var(--text-secondary)]">
             <li>Tải và cài đặt Windows Companion từ GitHub Releases (ứng dụng tự phát hiện agy.exe trên máy).</li>
             <li>Nếu chưa có Antigravity CLI, nhấn liên kết cài chính thức từ Google trong ứng dụng Companion.</li>
             <li>Nhấn Tạo mã ghép nối bên trên và dán mã WIN-XXXXX-XXXXX vào Windows Companion.</li>
-            <li>Trong Windows Companion, nhấn Thêm tài khoản Google để đăng nhập từng tài khoản (5 đến 10 tài khoản) qua trình duyệt chính thức.</li>
+            <li>Mặc định Companion chỉ dùng agy.exe usage --json qua OS Keyring chính thức của Google cho tài khoản đang đăng nhập (không đọc/trích xuất token OAuth); các tài khoản bổ sung theo dõi qua CLI chính thức hoặc nhập snapshot thủ công trên web.</li>
           </ol>
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <div className="flex items-center gap-2 text-[var(--text-secondary)]">
               <ShieldCheck size={16} className="text-[var(--primary)]" />
               <span>
-                Token OAuth và khóa ký ECDSA P-256 luôn giữ cục bộ bằng Windows DPAPI.
+                Chế độ an toàn mặc định: không trích xuất token OAuth của Google, khóa thiết bị dùng Windows DPAPI và ECDSA P-256.
               </span>
             </div>
             <div className="flex flex-wrap gap-2">
@@ -130,7 +130,7 @@ export function ConnectionsPage() {
                 rel="noopener noreferrer"
                 className="ac-btn-secondary min-h-[36px] px-3 text-xs no-underline"
               >
-                Tải Windows Companion (v1.0.1)
+                Tải Windows Companion (v1.0.2)
               </a>
             </div>
           </div>

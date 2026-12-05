@@ -10,6 +10,7 @@ namespace AICockpitCompanion
         public static int Main(string[] args)
         {
             bool allowLocalHttp = false;
+            bool experimentalFileProfiles = false;
             bool minimized = false;
 
             foreach (string arg in args)
@@ -21,6 +22,10 @@ namespace AICockpitCompanion
                 if (string.Equals(arg, "--allow-local-http", StringComparison.OrdinalIgnoreCase))
                 {
                     allowLocalHttp = true;
+                }
+                if (string.Equals(arg, "--enable-experimental-file-profiles", StringComparison.OrdinalIgnoreCase))
+                {
+                    experimentalFileProfiles = true;
                 }
                 if (string.Equals(arg, "--minimized", StringComparison.OrdinalIgnoreCase))
                 {
@@ -38,7 +43,7 @@ namespace AICockpitCompanion
 
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new TrayAppContext(minimized, allowLocalHttp));
+                Application.Run(new TrayAppContext(minimized, allowLocalHttp, experimentalFileProfiles));
                 return 0;
             }
         }

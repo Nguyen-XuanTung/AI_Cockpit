@@ -10,7 +10,7 @@ namespace AICockpitCompanion
 {
     internal static class SyncClient
     {
-        public const string AgentVersion = "1.0.1";
+        public const string AgentVersion = "1.0.2";
         public const string ProductionApiHost = "ai-cockpit.hanpath.workers.dev";
         public const string ProductionApiUrl = "https://ai-cockpit.hanpath.workers.dev";
 

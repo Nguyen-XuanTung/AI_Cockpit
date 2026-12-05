@@ -173,7 +173,7 @@ export const DevicePairConsumeSchema = z.object({
     ),
   deviceName: z.string().trim().min(1).max(80),
   platform: z.enum(['windows', 'macos', 'linux', 'other']).default('windows'),
-  agentVersion: z.string().trim().min(1).max(40).default('1.0.1'),
+  agentVersion: z.string().trim().min(1).max(40).default('1.0.2'),
   agyCliVersion: z.string().trim().max(40).nullable().optional(),
   publicKeyJwk: EcP256PublicKeyJwkSchema,
 });

@@ -4,9 +4,9 @@ $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 & (Join-Path $Root 'build.ps1')
 
 $BuildExe = Join-Path $Root 'build\AICockpitCompanion.exe'
-& $BuildExe --self-test
-if ($LASTEXITCODE -ne 0) {
-  throw "Self-test that bai (exit=$LASTEXITCODE)."
+$SelfTestProc = Start-Process -FilePath $BuildExe -ArgumentList '--self-test' -Wait -PassThru -NoNewWindow
+if ($SelfTestProc.ExitCode -ne 0) {
+  throw "Self-test that bai (exit=$($SelfTestProc.ExitCode))."
 }
 
 $DistDir = Join-Path $Root 'dist'

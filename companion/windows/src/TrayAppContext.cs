@@ -18,6 +18,7 @@ namespace AICockpitCompanion
         private readonly object _syncLock = new object();
         private readonly object _configLock = new object();
         private readonly bool _allowLocalHttp;
+        private readonly bool _experimentalFileProfiles;
         private readonly CancellationTokenSource _shutdownCts = new CancellationTokenSource();
 
         private bool _syncing;
@@ -29,9 +30,10 @@ namespace AICockpitCompanion
         public CompanionConfig Config { get; private set; }
         public object ConfigLock { get { return _configLock; } }
 
-        public TrayAppContext(bool startMinimized, bool allowLocalHttp = false)
+        public TrayAppContext(bool startMinimized, bool allowLocalHttp = false, bool experimentalFileProfiles = false)
         {
             _allowLocalHttp = allowLocalHttp;
+            _experimentalFileProfiles = experimentalFileProfiles;
 
             int orphansCleaned = SecurityHelper.CleanupOrphanRuntimeDirectories();
             if (orphansCleaned > 0)
@@ -41,6 +43,7 @@ namespace AICockpitCompanion
 
             Config = ConfigStore.Load();
             Config.AllowLocalhostHttp = allowLocalHttp;
+            Config.ExperimentalMultiProfileEnabled = experimentalFileProfiles;
             ConfigStore.Save(Config);
 
             var menu = new ContextMenuStrip();
@@ -68,7 +71,7 @@ namespace AICockpitCompanion
             _tray = new NotifyIcon
             {
                 Icon = SystemIcons.Application,
-                Text = "AI Cockpit Companion v1.0.1",
+                Text = "AI Cockpit Companion v1.0.2",
                 ContextMenuStrip = menu,
                 Visible = true
             };
@@ -126,6 +129,15 @@ namespace AICockpitCompanion
             catch { }
         }
 
+        public void SetEnableCreditsQuery(bool enable)
+        {
+            lock (_configLock)
+            {
+                Config.EnableCreditsQuery = enable;
+                ConfigStore.Save(Config);
+            }
+        }
+
         public void SetPaused(bool paused)
         {
             lock (_configLock)
@@ -170,19 +182,22 @@ namespace AICockpitCompanion
             try
             {
                 string agyPath;
+                bool enableCredits;
                 bool disableCredits;
+                bool experimentalProfiles;
                 List<LocalAccountProfile> snapshotAccounts;
                 lock (_configLock)
                 {
                     agyPath = AgyRunner.FindAgyExecutable(Config.AgyPathOverride);
+                    enableCredits = Config.EnableCreditsQuery;
                     disableCredits = Config.DisableCreditsQuery;
+                    experimentalProfiles = _experimentalFileProfiles;
                     snapshotAccounts = new List<LocalAccountProfile>();
                     foreach (var acc in Config.Accounts)
                     {
-                        if (!acc.DeletedOnCloud)
-                        {
-                            snapshotAccounts.Add(acc);
-                        }
+                        if (acc.DeletedOnCloud) continue;
+                        if (!acc.UseOsKeyring && !experimentalProfiles) continue;
+                        snapshotAccounts.Add(acc);
                     }
                 }
 
@@ -194,7 +209,7 @@ namespace AICockpitCompanion
                 {
                     if (_shutdownCts.IsCancellationRequested) break;
 
-                    var outcome = AgyRunner.QueryProfile(agyPath, acc, disableCredits, _shutdownCts.Token);
+                    var outcome = AgyRunner.QueryProfile(agyPath, acc, enableCredits, disableCredits, experimentalProfiles, _shutdownCts.Token);
                     if (outcome.CreditsCircuitBreakerTripped)
                     {
                         trippedCredits = true;
@@ -214,17 +229,21 @@ namespace AICockpitCompanion
 
                         if (outcome.ObservedIdentity != null)
                         {
-                            if (!string.IsNullOrEmpty(outcome.ObservedIdentity.SubjectId))
+                            if (!string.IsNullOrEmpty(outcome.ObservedIdentity.SubjectId) && string.IsNullOrEmpty(acc.BoundSubjectId))
                             {
-                                acc.VerifiedSubjectId = outcome.ObservedIdentity.SubjectId;
+                                acc.BoundSubjectId = outcome.ObservedIdentity.SubjectId;
                             }
-                            if (!string.IsNullOrEmpty(outcome.ObservedIdentity.Email))
+                            if (!string.IsNullOrEmpty(outcome.ObservedIdentity.Email) && string.IsNullOrEmpty(ConfigStore.GetDecryptedBoundEmail(acc)))
                             {
                                 ConfigStore.SetBoundEmail(acc, outcome.ObservedIdentity.Email);
                             }
                             if (!string.IsNullOrEmpty(outcome.ObservedIdentity.Source) && outcome.ObservedIdentity.Source != "none")
                             {
                                 acc.IdentitySource = outcome.ObservedIdentity.Source;
+                            }
+                            if (acc.IdentityVerificationState == "none" && outcome.ObservedIdentity.VerificationLevel == IdentityVerificationLevel.Unverified)
+                            {
+                                acc.IdentityVerificationState = "unverified";
                             }
                         }
 

@@ -10,19 +10,35 @@ using System.Web.Script.Serialization;
 
 namespace AICockpitCompanion
 {
+    internal enum IdentityVerificationLevel
+    {
+        None,
+        Unverified,
+        CliProvided,
+        UserConfirmed,
+        CryptographicallyVerified
+    }
+
+    internal enum IdentityMatchResult
+    {
+        Match,
+        Mismatch,
+        Unknown
+    }
+
     internal sealed class AccountIdentityInfo
     {
         public string SubjectId { get; set; }
         public string Email { get; set; }
         public string Source { get; set; }
-        public bool IsVerified { get; set; }
+        public IdentityVerificationLevel VerificationLevel { get; set; }
 
         public AccountIdentityInfo()
         {
             SubjectId = string.Empty;
             Email = string.Empty;
             Source = "none";
-            IsVerified = false;
+            VerificationLevel = IdentityVerificationLevel.None;
         }
     }
 
@@ -400,10 +416,11 @@ namespace AICockpitCompanion
                                         string mail = GetString(claims, "email").Trim().ToLowerInvariant();
                                         if (!string.IsNullOrEmpty(sub) || !string.IsNullOrEmpty(mail))
                                         {
+                                            // Decoding JWT payload without JWKS signature, iss, aud, and exp verification is NEVER cryptographically verified.
                                             info.SubjectId = sub;
                                             info.Email = mail;
-                                            info.Source = "id_token_jwt";
-                                            info.IsVerified = !string.IsNullOrEmpty(sub);
+                                            info.Source = "id_token_jwt_unverified";
+                                            info.VerificationLevel = IdentityVerificationLevel.Unverified;
                                             return info;
                                         }
                                     }
@@ -417,8 +434,8 @@ namespace AICockpitCompanion
                             {
                                 info.SubjectId = topSub;
                                 info.Email = topMail;
-                                info.Source = "token_json";
-                                info.IsVerified = !string.IsNullOrEmpty(topSub);
+                                info.Source = "token_json_unverified";
+                                info.VerificationLevel = IdentityVerificationLevel.Unverified;
                                 return info;
                             }
                         }
@@ -432,35 +449,123 @@ namespace AICockpitCompanion
             {
                 info.Email = logEmail;
                 info.Source = "cli_log_unverified";
-                info.IsVerified = false;
+                info.VerificationLevel = IdentityVerificationLevel.Unverified;
             }
             return info;
         }
 
-        public static bool CheckIdentityMatch(LocalAccountProfile profile, AccountIdentityInfo observed, out string mismatchReason)
+        public static IdentityMatchResult CheckIdentityMatch(LocalAccountProfile profile, AccountIdentityInfo observed, out string detailReason)
         {
-            mismatchReason = string.Empty;
-            if (profile == null || observed == null) return true;
-
-            if (!string.IsNullOrEmpty(profile.VerifiedSubjectId) && !string.IsNullOrEmpty(observed.SubjectId))
+            detailReason = string.Empty;
+            if (profile == null || observed == null)
             {
-                if (!string.Equals(profile.VerifiedSubjectId, observed.SubjectId, StringComparison.Ordinal))
+                detailReason = "Thiếu hồ sơ hoặc dữ liệu định danh để đối chiếu.";
+                return IdentityMatchResult.Unknown;
+            }
+
+            string expectedSub = !string.IsNullOrEmpty(profile.BoundSubjectId)
+                ? profile.BoundSubjectId.Trim()
+                : (profile.VerifiedSubjectId ?? string.Empty).Trim();
+            string expectedEmail = ConfigStore.GetDecryptedBoundEmail(profile).Trim();
+            string observedSub = (observed.SubjectId ?? string.Empty).Trim();
+            string observedEmail = (observed.Email ?? string.Empty).Trim();
+
+            if (string.IsNullOrEmpty(expectedSub) && string.IsNullOrEmpty(expectedEmail))
+            {
+                detailReason = "Hồ sơ hiện tại chưa có định danh gắn kết để đối chiếu.";
+                return IdentityMatchResult.Unknown;
+            }
+
+            if (string.IsNullOrEmpty(observedSub) && string.IsNullOrEmpty(observedEmail))
+            {
+                detailReason = "Phiên hiện tại không cung cấp dữ liệu định danh để đối chiếu.";
+                return IdentityMatchResult.Unknown;
+            }
+
+            if (!string.IsNullOrEmpty(expectedSub))
+            {
+                if (!string.IsNullOrEmpty(observedSub))
                 {
-                    mismatchReason = "Mã định danh Google (subject) của tài khoản vừa đăng nhập khác với hồ sơ ban đầu.";
-                    return false;
+                    if (!string.Equals(expectedSub, observedSub, StringComparison.Ordinal))
+                    {
+                        detailReason = "Mã định danh Google (subject) của phiên hiện tại khác với hồ sơ ban đầu.";
+                        return IdentityMatchResult.Mismatch;
+                    }
+                    if (!string.IsNullOrEmpty(expectedEmail) &&
+                        !string.IsNullOrEmpty(observedEmail) &&
+                        !string.Equals(expectedEmail, observedEmail, StringComparison.OrdinalIgnoreCase) &&
+                        observed.VerificationLevel != IdentityVerificationLevel.CryptographicallyVerified)
+                    {
+                        detailReason = "Địa chỉ email thay đổi trong khi JWT subject chưa được xác minh bằng mật mã.";
+                        return IdentityMatchResult.Mismatch;
+                    }
+                    return IdentityMatchResult.Match;
                 }
+
+                if (!string.IsNullOrEmpty(expectedEmail) &&
+                    !string.IsNullOrEmpty(observedEmail) &&
+                    !string.Equals(expectedEmail, observedEmail, StringComparison.OrdinalIgnoreCase))
+                {
+                    detailReason = "Địa chỉ email vừa quan sát khác với hồ sơ ban đầu.";
+                    return IdentityMatchResult.Mismatch;
+                }
+
+                detailReason = "Thiếu mã subject ở phiên hiện tại nên không thể tự động xác nhận khớp hồ sơ.";
+                return IdentityMatchResult.Unknown;
+            }
+
+            if (string.IsNullOrEmpty(observedEmail))
+            {
+                detailReason = "Thiếu địa chỉ email ở phiên hiện tại nên không thể đối chiếu với hồ sơ.";
+                return IdentityMatchResult.Unknown;
+            }
+
+            if (!string.Equals(expectedEmail, observedEmail, StringComparison.OrdinalIgnoreCase))
+            {
+                detailReason = "Địa chỉ email vừa quan sát khác với hồ sơ đang gắn kết.";
+                return IdentityMatchResult.Mismatch;
+            }
+
+            return IdentityMatchResult.Match;
+        }
+
+        public static bool EvaluateReauthCommitPolicy(
+            LocalAccountProfile targetProfile,
+            AccountIdentityInfo stagedIdentity,
+            IEnumerable<LocalAccountProfile> allProfiles,
+            out IdentityMatchResult matchResult,
+            out LocalAccountProfile duplicateOther,
+            out bool requiresUserConfirmation,
+            out string reason)
+        {
+            duplicateOther = null;
+            requiresUserConfirmation = true;
+            matchResult = CheckIdentityMatch(targetProfile, stagedIdentity, out reason);
+
+            if (matchResult == IdentityMatchResult.Mismatch)
+            {
+                duplicateOther = FindDuplicateProfile(allProfiles, stagedIdentity, targetProfile != null ? targetProfile.ProfileId : null);
+                return false;
+            }
+
+            if (matchResult == IdentityMatchResult.Unknown)
+            {
+                if (string.IsNullOrEmpty(reason))
+                {
+                    reason = "Không đủ dữ liệu định danh để đối chiếu tự động.";
+                }
+                requiresUserConfirmation = true;
+                return false;
+            }
+
+            if (stagedIdentity == null || stagedIdentity.VerificationLevel != IdentityVerificationLevel.CryptographicallyVerified)
+            {
+                reason = "Dữ liệu định danh chỉ mới đọc từ CLI chưa qua xác minh chữ ký mật mã (issuer/JWKS).";
+                requiresUserConfirmation = true;
                 return true;
             }
 
-            string expectedEmail = ConfigStore.GetDecryptedBoundEmail(profile);
-            if (!string.IsNullOrEmpty(expectedEmail) && !string.IsNullOrEmpty(observed.Email))
-            {
-                if (!string.Equals(expectedEmail.Trim(), observed.Email.Trim(), StringComparison.OrdinalIgnoreCase))
-                {
-                    mismatchReason = "Địa chỉ Gmail vừa đăng nhập khác với tài khoản đang gắn với hồ sơ này.";
-                    return false;
-                }
-            }
+            requiresUserConfirmation = false;
             return true;
         }
 
@@ -475,9 +580,12 @@ namespace AICockpitCompanion
                 if (acc == null || acc.DeletedOnCloud) continue;
                 if (!string.IsNullOrEmpty(excludeProfileId) && acc.ProfileId == excludeProfileId) continue;
 
-                if (!string.IsNullOrEmpty(acc.VerifiedSubjectId) &&
+                string existingSub = !string.IsNullOrEmpty(acc.BoundSubjectId)
+                    ? acc.BoundSubjectId.Trim()
+                    : (acc.VerifiedSubjectId ?? string.Empty).Trim();
+                if (!string.IsNullOrEmpty(existingSub) &&
                     !string.IsNullOrEmpty(observed.SubjectId) &&
-                    string.Equals(acc.VerifiedSubjectId, observed.SubjectId, StringComparison.Ordinal))
+                    string.Equals(existingSub, observed.SubjectId, StringComparison.Ordinal))
                 {
                     return acc;
                 }
@@ -496,7 +604,9 @@ namespace AICockpitCompanion
         public static AgyQueryOutcome QueryProfile(
             string agyPath,
             LocalAccountProfile profile,
+            bool enableCreditsQuery,
             bool disableCreditsQuery,
+            bool experimentalMultiProfileEnabled,
             CancellationToken cancelToken)
         {
             if (cancelToken.IsCancellationRequested)
@@ -528,12 +638,23 @@ namespace AICockpitCompanion
                         return ClassifyCliFailure(usageRes.Stderr, usageRes.Stdout, redactEmails);
                     }
                     string creditsOut = null;
-                    if (!disableCreditsQuery)
+                    if (enableCreditsQuery && !disableCreditsQuery)
                     {
                         var creditsRes = RunProcess(agyPath, "-p /credits --output-format json --print-timeout 10s", null, null, false, 15000);
                         if (creditsRes.ExitCode == 0) creditsOut = creditsRes.Stdout;
                     }
                     return ParseUsageAndCredits(usageRes.Stdout, creditsOut, nowIso, redactEmails);
+                }
+
+                if (!experimentalMultiProfileEnabled)
+                {
+                    return new AgyQueryOutcome
+                    {
+                        Success = false,
+                        ConnectionStatus = "offline",
+                        ErrorCode = "EXPERIMENTAL_MODE_DISABLED",
+                        ErrorMessage = "Chế độ đa hồ sơ dùng file token đang tắt theo mặc định an toàn. Dùng OS Keyring chính thức hoặc nhập snapshot thủ công trên web."
+                    };
                 }
 
                 string tokenDpapiPath = GetProfileTokenPath(profile.ProfileId);
@@ -565,15 +686,28 @@ namespace AICockpitCompanion
                     string beforeHash = SecurityHelper.ComputeSha256Hex(Convert.ToBase64String(tokenPlain));
 
                     var preIdentity = ExtractIdentityFromTokenAndLog(tokenPlain, null);
-                    string mismatchReason;
-                    if (!CheckIdentityMatch(profile, preIdentity, out mismatchReason))
+                    string matchReason;
+                    var preMatch = CheckIdentityMatch(profile, preIdentity, out matchReason);
+                    if (preMatch == IdentityMatchResult.Mismatch)
                     {
                         return new AgyQueryOutcome
                         {
                             Success = false,
                             ConnectionStatus = "needs_reauth",
                             ErrorCode = "IDENTITY_MISMATCH",
-                            ErrorMessage = mismatchReason,
+                            ErrorMessage = matchReason,
+                            ObservedIdentity = preIdentity
+                        };
+                    }
+                    if (preMatch == IdentityMatchResult.Unknown &&
+                        profile.IdentityVerificationState != "user_confirmed")
+                    {
+                        return new AgyQueryOutcome
+                        {
+                            Success = false,
+                            ConnectionStatus = "needs_reauth",
+                            ErrorCode = "IDENTITY_UNKNOWN",
+                            ErrorMessage = matchReason,
                             ObservedIdentity = preIdentity
                         };
                     }
@@ -590,7 +724,7 @@ namespace AICockpitCompanion
                     string quotedLog = "--log-file \"" + cliLogPath + "\"";
                     var usageRes = RunProcess(agyPath, "usage --json " + quotedLog, tempHome, cliLogPath, true, 20000);
                     string creditsOut = null;
-                    if (usageRes.ExitCode == 0 && !disableCreditsQuery)
+                    if (usageRes.ExitCode == 0 && enableCreditsQuery && !disableCreditsQuery)
                     {
                         var creditsRes = RunProcess(agyPath, "-p /credits --output-format json --print-timeout 10s " + quotedLog, tempHome, cliLogPath, true, 15000);
                         if (creditsRes.ExitCode == 0) creditsOut = creditsRes.Stdout;
@@ -603,18 +737,30 @@ namespace AICockpitCompanion
                         if (File.Exists(runtimeTokenPath))
                         {
                             updatedBytes = File.ReadAllBytes(runtimeTokenPath);
-                            // Delete runtime plaintext token immediately once read back
                             try { File.Delete(runtimeTokenPath); } catch { }
                             observed = ExtractIdentityFromTokenAndLog(updatedBytes, cliLogPath);
 
-                            if (!CheckIdentityMatch(profile, observed, out mismatchReason))
+                            var postMatch = CheckIdentityMatch(profile, observed, out matchReason);
+                            if (postMatch == IdentityMatchResult.Mismatch)
                             {
                                 return new AgyQueryOutcome
                                 {
                                     Success = false,
                                     ConnectionStatus = "needs_reauth",
                                     ErrorCode = "IDENTITY_MISMATCH",
-                                    ErrorMessage = mismatchReason,
+                                    ErrorMessage = matchReason,
+                                    ObservedIdentity = observed
+                                };
+                            }
+                            if (postMatch == IdentityMatchResult.Unknown &&
+                                profile.IdentityVerificationState != "user_confirmed")
+                            {
+                                return new AgyQueryOutcome
+                                {
+                                    Success = false,
+                                    ConnectionStatus = "needs_reauth",
+                                    ErrorCode = "IDENTITY_UNKNOWN",
+                                    ErrorMessage = matchReason,
                                     ObservedIdentity = observed
                                 };
                             }
@@ -623,7 +769,7 @@ namespace AICockpitCompanion
                             if (updatedBytes.Length > 0 && afterHash != beforeHash)
                             {
                                 SecurityHelper.AtomicWriteProtectedBytes(tokenDpapiPath, updatedBytes);
-                                updatedBytes = null; // cleared inside AtomicWriteProtectedBytes
+                                updatedBytes = null;
                             }
                         }
                         else
