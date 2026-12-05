@@ -1,0 +1,17 @@
+{
+  "name": "AI Cockpit",
+  "short_name": "AI Cockpit",
+  "description": "Bảng điều khiển theo dõi hạn mức tài khoản Google AI và Antigravity cá nhân.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f7f7f2",
+  "theme_color": "#315c49",
+  "lang": "vi",
+  "icons": [
+    {
+      "src": "/icons/logo.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
