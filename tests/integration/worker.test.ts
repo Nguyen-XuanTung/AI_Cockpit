@@ -78,21 +78,6 @@ async function signDeviceRequest(params: {
   };
 }
 
-function extractCookies(res: Response): Record<string, string> {
-  const cookies: Record<string, string> = {};
-  const setCookie = res.headers.getSetCookie
-    ? res.headers.getSetCookie()
-    : [res.headers.get('Set-Cookie') ?? ''].filter(Boolean);
-  for (const line of setCookie) {
-    const pair = line.split(';')[0] ?? '';
-    const eq = pair.indexOf('=');
-    if (eq > 0) {
-      cookies[pair.slice(0, eq).trim()] = decodeURIComponent(pair.slice(eq + 1).trim());
-    }
-  }
-  return cookies;
-}
-
 async function applySqlFile(db: D1Database, filePath: string) {
   const sql = readFileSync(filePath, 'utf8');
   const statements = sql
@@ -131,26 +116,41 @@ afterAll(async () => {
   await proxy.dispose();
 });
 
-describe('AI Cockpit Worker, Security, Sync & Performance Integration Suite (v1.0.1)', () => {
-  let sessionCookie = '';
-  let csrfToken = '';
+describe('AI Cockpit Worker, Security, Sync & Performance Integration Suite (v1.0.2)', () => {
   let pairedDeviceId = '';
   let pairedDeviceToken = '';
   let deviceKey!: EcKeyMaterial;
 
   function authedHeaders(extra?: Record<string, string>): HeadersInit {
     return {
-      Cookie: `ac_session=${sessionCookie}; ac_csrf=${csrfToken}`,
-      'X-CSRF-Token': csrfToken,
       Origin: 'http://127.0.0.1:8788',
       ...extra,
     };
   }
 
-  it('fails closed on unauthenticated routes and blocks dev-login in production', async () => {
-    const unauth = await worker.fetch(new Request('http://127.0.0.1:8788/api/v1/accounts'), env);
-    expect(unauth.status).toBe(401);
-    expect(unauth.headers.get('X-Frame-Options')).toBe('DENY');
+  it('allows direct owner dashboard access without access key while enforcing security headers and origin checks', async () => {
+    const directRes = await worker.fetch(new Request('http://127.0.0.1:8788/api/v1/accounts'), env);
+    expect(directRes.status).toBe(200);
+    expect(directRes.headers.get('X-Frame-Options')).toBe('DENY');
+
+    const statusRes = await worker.fetch(new Request('http://127.0.0.1:8788/api/v1/auth/status'), env);
+    expect(statusRes.status).toBe(200);
+    const statusJson = (await statusRes.json()) as {
+      authenticated: boolean;
+      accessKeyEnabled: boolean;
+    };
+    expect(statusJson.authenticated).toBe(true);
+    expect(statusJson.accessKeyEnabled).toBe(false);
+
+    const accessKeyDisabled = await worker.fetch(
+      new Request('http://127.0.0.1:8788/api/v1/auth/access-key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accessKey: 'ac_test_key_should_be_disabled' }),
+      }),
+      env,
+    );
+    expect(accessKeyDisabled.status).toBe(410);
 
     const prodEnv: Env = { ...env, ENVIRONMENT: 'production', AUTH_DEV_BYPASS_ENABLED: 'false' };
     const devLoginProd = await worker.fetch(
@@ -160,28 +160,43 @@ describe('AI Cockpit Worker, Security, Sync & Performance Integration Suite (v1.
     expect(devLoginProd.status).toBe(403);
   });
 
-  it('authenticates via dev-login, enforces CSRF, enforces LifeHub service token scope, and supports single-use SSO handoff', async () => {
-    const loginRes = await worker.fetch(
-      new Request('http://127.0.0.1:8788/api/v1/auth/dev-login', { method: 'POST' }),
-      env,
-    );
-    expect(loginRes.status).toBe(200);
-    const cookies = extractCookies(loginRes);
-    sessionCookie = cookies['ac_session']!;
-    csrfToken = cookies['ac_csrf']!;
-
-    const noCsrf = await worker.fetch(
+  it('blocks cross-origin mutations, invalid Bearer tokens, enforces LifeHub service token scope, and supports single-use SSO handoff', async () => {
+    const crossOrigin = await worker.fetch(
       new Request('http://127.0.0.1:8788/api/v1/accounts', {
         method: 'POST',
         headers: {
-          Cookie: `ac_session=${sessionCookie}; ac_csrf=${csrfToken}`,
+          Origin: 'https://attacker.example',
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ displayName: 'BlockedNoCsrf' }),
+        body: JSON.stringify({ displayName: 'BlockedCrossOrigin' }),
       }),
       env,
     );
-    expect(noCsrf.status).toBe(403);
+    expect(crossOrigin.status).toBe(403);
+
+    const crossSiteFetch = await worker.fetch(
+      new Request('http://127.0.0.1:8788/api/v1/accounts', {
+        method: 'POST',
+        headers: {
+          'Sec-Fetch-Site': 'cross-site',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ displayName: 'BlockedCrossSite' }),
+      }),
+      env,
+    );
+    expect(crossSiteFetch.status).toBe(403);
+
+    const invalidBearer = await worker.fetch(
+      new Request('http://127.0.0.1:8788/api/v1/accounts', {
+        method: 'GET',
+        headers: {
+          Authorization: 'Bearer invalid_service_token_12345678901234567890',
+        },
+      }),
+      env,
+    );
+    expect(invalidBearer.status).toBe(401);
 
     // Service token scope enforcement: cannot access owner session management or browser pair endpoints
     const svcSessionsRes = await worker.fetch(
@@ -201,6 +216,15 @@ describe('AI Cockpit Worker, Security, Sync & Performance Integration Suite (v1.
       env,
     );
     expect(svcPairCreateRes.status).toBe(403);
+
+    const svcAccountsRes = await worker.fetch(
+      new Request('http://127.0.0.1:8788/api/v1/accounts', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${lifehubServiceToken}` },
+      }),
+      env,
+    );
+    expect(svcAccountsRes.status).toBe(200);
 
     // LifeHub service creates SSO handoff token
     const handoffCreate = await worker.fetch(

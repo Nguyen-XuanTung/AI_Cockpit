@@ -1,19 +1,14 @@
 import { z } from 'zod';
 import type { AuthPrincipal, Env } from '../env';
-import {
-  computeAccessKeyFingerprint,
-  isAccessKeyConfigured,
-  verifyAccessKey,
-} from '../infrastructure/accessKey';
+import { computeAccessKeyFingerprint } from '../infrastructure/accessKey';
 import { sha256Base64Url } from '../infrastructure/hmac';
 import {
-  authenticateRequest,
   clearSessionCookies,
   createSessionCookies,
   generateRandomToken,
   isLocalDevBypassAllowed,
 } from '../middleware/auth';
-import { checkRateLimit, peekRateLimit, resetRateLimit } from '../middleware/rateLimit';
+import { checkRateLimit } from '../middleware/rateLimit';
 import { errorResponse, jsonResponse } from '../middleware/securityHeaders';
 
 const PAIR_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
@@ -42,101 +37,21 @@ export async function handlePublicAuthRoutes(
   env: Env,
 ): Promise<Response | null> {
   if (url.pathname === '/api/v1/auth/status' && request.method === 'GET') {
-    const principal = await authenticateRequest(request, env);
     return jsonResponse({
-      authenticated: Boolean(principal),
-      accessKeyEnabled: isAccessKeyConfigured(env),
+      authenticated: true,
+      accessKeyEnabled: false,
       lifehubSsoEnabled: Boolean(env.LIFEHUB_SERVICE_TOKEN_HASH?.trim()),
-      devLoginEnabled: isLocalDevBypassAllowed(url, env),
+      devLoginEnabled: false,
       environment: env.ENVIRONMENT ?? 'production',
     });
   }
 
   if (url.pathname === '/api/v1/auth/access-key' && request.method === 'POST') {
-    const origin = request.headers.get('Origin');
-    if (origin && origin !== url.origin) {
-      return errorResponse('ORIGIN_MISMATCH', 'Nguồn yêu cầu không hợp lệ', 403);
-    }
-
-    if (!isAccessKeyConfigured(env)) {
-      return errorResponse(
-        'ACCESS_KEY_NOT_CONFIGURED',
-        'Mã truy cập cá nhân chưa được thiết lập trên máy chủ',
-        503,
-      );
-    }
-
-    const ip = request.headers.get('CF-Connecting-IP') ?? 'local';
-    const ipBucket = `ac-key-ip:${ip}`;
-    const globalFailBucket = 'ac-key-global-fail';
-
-    const globalLock = await peekRateLimit(env.DB, globalFailBucket, 10, 30 * 60_000);
-    if (!globalLock.allowed) {
-      const mins = Math.max(1, Math.ceil(globalLock.retryAfterSeconds / 60));
-      return jsonResponse(
-        {
-          error: {
-            code: 'LOCKED_OUT',
-            message: `Tạm khóa đăng nhập do nhập sai quá nhiều lần. Thử lại sau ${mins} phút.`,
-          },
-        },
-        429,
-        { 'Retry-After': String(globalLock.retryAfterSeconds) },
-      );
-    }
-
-    const ipRl = await checkRateLimit(env.DB, ipBucket, 5, 15 * 60_000);
-    if (!ipRl.allowed) {
-      const mins = Math.max(1, Math.ceil(ipRl.retryAfterSeconds / 60));
-      return jsonResponse(
-        {
-          error: {
-            code: 'RATE_LIMITED',
-            message: `Bạn đã thử quá nhiều lần. Thử lại sau ${mins} phút.`,
-          },
-        },
-        429,
-        { 'Retry-After': String(ipRl.retryAfterSeconds) },
-      );
-    }
-
-    const body = await request.json().catch(() => null);
-    const parsed = z
-      .object({
-        accessKey: z.string().trim().min(1).max(256),
-        rememberDevice: z.boolean().default(true),
-        deviceLabel: z.string().trim().min(1).max(60).optional(),
-      })
-      .safeParse(body);
-
-    if (!parsed.success) {
-      return errorResponse('VALIDATION_ERROR', 'Vui lòng nhập mã truy cập hợp lệ', 400);
-    }
-
-    const valid = await verifyAccessKey(parsed.data.accessKey, env);
-    if (!valid) {
-      await checkRateLimit(env.DB, globalFailBucket, 10, 30 * 60_000);
-      return errorResponse('INVALID_ACCESS_KEY', 'Mã truy cập không đúng. Vui lòng kiểm tra lại.', 401);
-    }
-
-    await resetRateLimit(env.DB, ipBucket);
-    await resetRateLimit(env.DB, globalFailBucket);
-
-    const userAgent = request.headers.get('User-Agent') ?? '';
-    const authKeyFp = await computeAccessKeyFingerprint(env);
-    const { sessionId, setCookies } = await createSessionCookies({
-      db: env.DB,
-      deviceLabel: parsed.data.deviceLabel ?? inferDeviceLabel(userAgent),
-      userAgent,
-      ipHint: ip,
-      isHttps: url.protocol === 'https:',
-      rememberDevice: parsed.data.rememberDevice,
-      authKeyFp,
-    });
-
-    const headers = new Headers();
-    for (const c of setCookies) headers.append('Set-Cookie', c);
-    return jsonResponse({ ok: true, sessionId }, 200, headers);
+    return errorResponse(
+      'ACCESS_KEY_DISABLED',
+      'AI Cockpit không yêu cầu mã truy cập riêng',
+      410,
+    );
   }
 
   if (url.pathname === '/api/v1/auth/dev-login' && request.method === 'POST') {

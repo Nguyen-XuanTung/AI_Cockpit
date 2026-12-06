@@ -19,33 +19,19 @@ test.describe('AI Cockpit v1.0.1 Multi-Viewport, Scale & Visual Verification', (
   }, testInfo) => {
     const consoleErrors: string[] = [];
     page.on('pageerror', (err) => consoleErrors.push(err.message));
-
-    const unauth = await page.request.get('/api/v1/accounts');
-    expect(unauth.status()).toBe(401);
-
-    await page.goto('/');
-    await expect(page).toHaveURL(/\/login$/);
-
-    await page.getByRole('button', { name: /Đăng nhập phiên phát triển/i }).click();
-    await expect(page).toHaveURL(/\/$/);
     page.on('console', (msg) => {
       if (msg.type() === 'error') consoleErrors.push(msg.text());
     });
 
+    await page.goto('/login');
+    await expect(page).toHaveURL(/\/$/);
     await expect(page.getByRole('heading', { name: 'Tổng quan hạn mức AI' })).toBeVisible();
 
     const runKeyPrefix = `acp:e2e-${testInfo.project.name}-${Date.now()}`;
 
     // Clean any leftover accounts & verify 0-account state
     await page.evaluate(async () => {
-      const csrf = decodeURIComponent(
-        document.cookie
-          .split(';')
-          .map((s) => s.trim())
-          .find((s) => s.startsWith('ac_csrf='))
-          ?.split('=')[1] ?? '',
-      );
-      const headers = { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf };
+      const headers = { 'Content-Type': 'application/json' };
       await fetch('/api/v1/settings', {
         method: 'PATCH',
         headers,
@@ -76,16 +62,9 @@ test.describe('AI Cockpit v1.0.1 Multi-Viewport, Scale & Visual Verification', (
 
     // Pair with ECDSA P-256 and ingest scales: 1 -> 5 -> 10 -> 20 accounts
     const pairResult = await page.evaluate(async () => {
-      const csrf = decodeURIComponent(
-        document.cookie
-          .split(';')
-          .map((s) => s.trim())
-          .find((s) => s.startsWith('ac_csrf='))
-          ?.split('=')[1] ?? '',
-      );
       const pairCodeRes = await fetch('/api/v1/devices/pair-code', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+        headers: { 'Content-Type': 'application/json' },
         body: '{}',
       });
       const { pairCode } = (await pairCodeRes.json()) as { pairCode: string };

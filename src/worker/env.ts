@@ -12,6 +12,6 @@ export interface Env {
 }
 
 export interface AuthPrincipal {
-  kind: 'session' | 'lifehub_service';
+  kind: 'owner_direct' | 'lifehub_service';
   sessionId?: string;
 }

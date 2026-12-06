@@ -20,7 +20,7 @@ Bảng điều khiển cá nhân theo dõi hạn mức sử dụng Google Antigr
 ## Kiến trúc tổng quan
 
 1. `src/shared`: Kiểu dữ liệu, schema Zod, chuẩn hóa múi giờ Việt Nam, adapter nhà cung cấp quota (`antigravityCliProvider`, `manualQuotaProvider`, `geminiApiProvider`) và bộ đánh giá cảnh báo.
-2. `src/worker`: Cloudflare Worker + D1 REST API (`/api/v1/*`), xác thực phiên cookie/CSRF, mã truy cập cá nhân, handoff SSO từ LifeHub, xác thực thiết bị Companion chống phát lại và dọn dẹp dữ liệu định kỳ.
+2. `src/worker`: Cloudflare Worker + D1 REST API (`/api/v1/*`), mở truy cập trực tiếp cho bảng điều khiển kèm kiểm tra Origin chống CSRF, liên kết dịch vụ LifeHub, xác thực thiết bị Companion bằng chữ ký ECDSA P-256 chống phát lại và dọn dẹp dữ liệu định kỳ.
 3. `src/client`: Giao diện React + Vite + Tailwind CSS cho desktop và điện thoại (chế độ sáng/tối).
 4. `companion/windows`: Ứng dụng khay hệ thống Windows gọn nhẹ biên dịch từ C# (.NET Framework), mặc định chạy `agy.exe usage --json` với OS Keyring chính thức của Google và chỉ lưu trạng thái cục bộ tối thiểu.
 
