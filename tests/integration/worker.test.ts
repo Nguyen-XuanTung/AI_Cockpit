@@ -110,28 +110,77 @@ beforeAll(async () => {
 
   await applySqlFile(env.DB, resolve(process.cwd(), 'migrations/0001_initial_schema.sql'));
   await applySqlFile(env.DB, resolve(process.cwd(), 'migrations/0002_v1_0_1_hardening.sql'));
+  await applySqlFile(env.DB, resolve(process.cwd(), 'migrations/0003_v1_1_0_connection_actions.sql'));
 });
 
 afterAll(async () => {
   await proxy.dispose();
 });
 
-describe('AI Cockpit Worker, Security, Sync & Performance Integration Suite (v1.0.2)', () => {
+function extractCookiesAndCsrf(res: Response): { cookieHeader: string; csrfToken: string } {
+  const hdrs = res.headers as unknown as { getSetCookie?: () => string[] };
+  const rawList =
+    typeof hdrs.getSetCookie === 'function'
+      ? hdrs.getSetCookie()
+      : (res.headers.get('Set-Cookie') ?? '').split(/,(?=\s*ac_)/);
+  const pairs: string[] = [];
+  let csrf = '';
+  for (const raw of rawList) {
+    const firstPart = raw.split(';')[0]?.trim() ?? '';
+    if (!firstPart.includes('=')) continue;
+    pairs.push(firstPart);
+    if (firstPart.startsWith('ac_csrf=')) {
+      csrf = decodeURIComponent(firstPart.slice('ac_csrf='.length));
+    }
+  }
+  return { cookieHeader: pairs.join('; '), csrfToken: csrf };
+}
+
+describe('AI Cockpit Worker, Security, Sync & Performance Integration Suite (v1.1.0)', () => {
   let pairedDeviceId = '';
   let pairedDeviceToken = '';
   let deviceKey!: EcKeyMaterial;
+  let ownerCookieHeader = '';
+  let ownerCsrfToken = '';
 
   function authedHeaders(extra?: Record<string, string>): HeadersInit {
     return {
       Origin: 'http://127.0.0.1:8788',
+      ...(ownerCookieHeader ? { Cookie: ownerCookieHeader } : {}),
+      ...(ownerCsrfToken ? { 'X-CSRF-Token': ownerCsrfToken } : {}),
       ...extra,
     };
   }
 
-  it('allows direct owner dashboard access without access key while enforcing security headers and origin checks', async () => {
-    const directRes = await worker.fetch(new Request('http://127.0.0.1:8788/api/v1/accounts'), env);
-    expect(directRes.status).toBe(200);
-    expect(directRes.headers.get('X-Frame-Options')).toBe('DENY');
+  it('enforces fail-closed auth (401) on anonymous requests, rejects access-key (410), validates dev-login & CSRF', async () => {
+    // Unauthenticated probes on all sensitive endpoints must fail closed (401)
+    for (const [method, path, body] of [
+      ['GET', '/api/v1/overview', undefined],
+      ['GET', '/api/v1/accounts', undefined],
+      ['POST', '/api/v1/accounts', JSON.stringify({ displayName: 'Anon' })],
+      ['DELETE', '/api/v1/accounts/fake-1', undefined],
+      ['GET', '/api/v1/export?format=csv&range=7d', undefined],
+      ['GET', '/api/v1/history?range=7d', undefined],
+      ['GET', '/api/v1/devices', undefined],
+      ['POST', '/api/v1/devices/pair-code', '{}'],
+      ['POST', '/api/v1/devices/commands', JSON.stringify({ commandType: 'connect_google_account' })],
+      ['GET', '/api/v1/settings', undefined],
+    ] as const) {
+      const res = await worker.fetch(
+        new Request(`http://127.0.0.1:8788${path}`, {
+          method,
+          headers: {
+            Origin: 'http://127.0.0.1:8788',
+            'Sec-Fetch-Site': 'same-origin',
+            ...(body ? { 'Content-Type': 'application/json' } : {}),
+          },
+          ...(body ? { body } : {}),
+        }),
+        env,
+      );
+      expect(res.status, `${method} ${path} should reject anonymous caller`).toBe(401);
+      expect(res.headers.get('X-Frame-Options')).toBe('DENY');
+    }
 
     const statusRes = await worker.fetch(new Request('http://127.0.0.1:8788/api/v1/auth/status'), env);
     expect(statusRes.status).toBe(200);
@@ -139,7 +188,7 @@ describe('AI Cockpit Worker, Security, Sync & Performance Integration Suite (v1.
       authenticated: boolean;
       accessKeyEnabled: boolean;
     };
-    expect(statusJson.authenticated).toBe(true);
+    expect(statusJson.authenticated).toBe(false);
     expect(statusJson.accessKeyEnabled).toBe(false);
 
     const accessKeyDisabled = await worker.fetch(
@@ -158,6 +207,42 @@ describe('AI Cockpit Worker, Security, Sync & Performance Integration Suite (v1.
       prodEnv,
     );
     expect(devLoginProd.status).toBe(403);
+
+    const devLoginOk = await worker.fetch(
+      new Request('http://127.0.0.1:8788/api/v1/auth/dev-login', {
+        method: 'POST',
+        headers: { Origin: 'http://127.0.0.1:8788' },
+      }),
+      env,
+    );
+    expect(devLoginOk.status).toBe(200);
+    const extracted = extractCookiesAndCsrf(devLoginOk);
+    expect(extracted.cookieHeader).toContain('ac_session=');
+    expect(extracted.csrfToken.length).toBeGreaterThan(10);
+    ownerCookieHeader = extracted.cookieHeader;
+    ownerCsrfToken = extracted.csrfToken;
+
+    // Authenticated cookie mutation without X-CSRF-Token must fail with 403
+    const missingCsrf = await worker.fetch(
+      new Request('http://127.0.0.1:8788/api/v1/accounts', {
+        method: 'POST',
+        headers: {
+          Origin: 'http://127.0.0.1:8788',
+          Cookie: ownerCookieHeader,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ displayName: 'MissingCsrf' }),
+      }),
+      env,
+    );
+    expect(missingCsrf.status).toBe(403);
+
+    const authedStatus = await worker.fetch(
+      new Request('http://127.0.0.1:8788/api/v1/auth/status', { headers: authedHeaders() }),
+      env,
+    );
+    const authedJson = (await authedStatus.json()) as { authenticated: boolean };
+    expect(authedJson.authenticated).toBe(true);
   });
 
   it('blocks cross-origin mutations, invalid Bearer tokens, enforces LifeHub service token scope, and supports single-use SSO handoff', async () => {
@@ -166,6 +251,8 @@ describe('AI Cockpit Worker, Security, Sync & Performance Integration Suite (v1.
         method: 'POST',
         headers: {
           Origin: 'https://attacker.example',
+          Cookie: ownerCookieHeader,
+          'X-CSRF-Token': ownerCsrfToken,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ displayName: 'BlockedCrossOrigin' }),
@@ -179,6 +266,8 @@ describe('AI Cockpit Worker, Security, Sync & Performance Integration Suite (v1.
         method: 'POST',
         headers: {
           'Sec-Fetch-Site': 'cross-site',
+          Cookie: ownerCookieHeader,
+          'X-CSRF-Token': ownerCsrfToken,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ displayName: 'BlockedCrossSite' }),
@@ -883,5 +972,238 @@ describe('AI Cockpit Worker, Security, Sync & Performance Integration Suite (v1.
       env,
     );
     expect(postRevokeSync.status).toBe(401);
-  });
+  }, 25_000);
+
+  it('handles v1.1.0 command queue (409 offline -> pair -> poll -> status), provider_verified plan & switched_away cache preservation', async () => {
+    await env.DB.prepare("UPDATE sync_devices SET status = 'revoked'").run();
+    // All previous devices are offline/revoked -> 409 COMPANION_OFFLINE
+    const offlineCmd = await worker.fetch(
+      new Request('http://127.0.0.1:8788/api/v1/devices/commands', {
+        method: 'POST',
+        headers: authedHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ commandType: 'connect_google_account' }),
+      }),
+      env,
+    );
+    expect(offlineCmd.status).toBe(409);
+
+    // Pair fresh v1.1.0 device
+    const v11Key = await generateDeviceSigningKey();
+    const pcRes = await worker.fetch(
+      new Request('http://127.0.0.1:8788/api/v1/devices/pair-code', {
+        method: 'POST',
+        headers: authedHeaders({ 'Content-Type': 'application/json' }),
+        body: '{}',
+      }),
+      env,
+    );
+    const { pairCode } = (await pcRes.json()) as { pairCode: string };
+    const pairRes = await worker.fetch(
+      new Request('http://127.0.0.1:8788/api/v1/devices/pair', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pairCode,
+          deviceName: 'WIN-V11-PC',
+          platform: 'windows',
+          agentVersion: '1.1.0',
+          agyCliVersion: '1.5.25',
+          publicKeyJwk: v11Key.publicKeyJwk,
+        }),
+      }),
+      env,
+    );
+    expect(pairRes.status).toBe(201);
+    const { deviceId: dId, deviceToken: dTok } = (await pairRes.json()) as {
+      deviceId: string;
+      deviceToken: string;
+    };
+
+    // LifeHub service token can also enqueue a remote connect command
+    const createCmd = await worker.fetch(
+      new Request('http://127.0.0.1:8788/api/v1/devices/commands', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${lifehubServiceToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ commandType: 'connect_google_account' }),
+      }),
+      env,
+    );
+    expect(createCmd.status).toBe(201);
+    const createdJson = (await createCmd.json()) as {
+      command: { id: string; status: string; commandType: string };
+    };
+    expect(createdJson.command.status).toBe('pending');
+
+    // Companion polls and receives command
+    const pollRes = await worker.fetch(
+      new Request('http://127.0.0.1:8788/api/v1/sync/poll-commands', {
+        method: 'POST',
+        headers: await signDeviceRequest({
+          method: 'POST',
+          path: '/api/v1/sync/poll-commands',
+          deviceId: dId,
+          deviceToken: dTok,
+          keyMaterial: v11Key,
+          rawBody: '{}',
+        }),
+        body: '{}',
+      }),
+      env,
+    );
+    expect(pollRes.status).toBe(200);
+    const pollJson = (await pollRes.json()) as { command: { id: string } | null };
+    expect(pollJson.command?.id).toBe(createdJson.command.id);
+
+    // Companion updates status -> completed
+    const cmdStatusBody = JSON.stringify({
+      commandId: createdJson.command.id,
+      status: 'completed',
+      statusMessage: 'Đã kết nối Google thành công',
+      resultEmail: 'verified.ultra@example.invalid',
+      resultPlanTier: 'ultra',
+    });
+    const updStatusRes = await worker.fetch(
+      new Request('http://127.0.0.1:8788/api/v1/sync/command-status', {
+        method: 'POST',
+        headers: await signDeviceRequest({
+          method: 'POST',
+          path: '/api/v1/sync/command-status',
+          deviceId: dId,
+          deviceToken: dTok,
+          keyMaterial: v11Key,
+          rawBody: cmdStatusBody,
+        }),
+        body: cmdStatusBody,
+      }),
+      env,
+    );
+    expect(updStatusRes.status).toBe(200);
+
+    const getCmdRes = await worker.fetch(
+      new Request(`http://127.0.0.1:8788/api/v1/devices/commands/${createdJson.command.id}`, {
+        headers: authedHeaders(),
+      }),
+      env,
+    );
+    expect(getCmdRes.status).toBe(200);
+    const getCmdJson = (await getCmdRes.json()) as {
+      command: { status: string; resultEmail: string | null; resultPlanTier: string | null };
+    };
+    expect(getCmdJson.command.status).toBe('completed');
+    expect(getCmdJson.command.resultEmail).toBe('verified.ultra@example.invalid');
+    expect(getCmdJson.command.resultPlanTier).toBe('ultra');
+
+    // Sync #1: provider_verified Ultra with 84% quota
+    const t1 = '2026-12-06T10:00:00Z';
+    const ingest1 = JSON.stringify({
+      agentVersion: '1.1.0',
+      syncedAt: t1,
+      accounts: [
+        {
+          externalIdentityKey: 'acp:g-verified-1',
+          displayName: 'Ultra Verified',
+          email: 'verified.ultra@example.invalid',
+          shareEmailToCloud: true,
+          inferredPlanTier: 'ultra',
+          planSource: 'provider_verified',
+          connectionStatus: 'connected',
+          quotas: [
+            {
+              providerId: 'antigravity-cli',
+              quotaCategory: 'antigravity_quota',
+              groupKey: 'gemini-models',
+              groupName: 'Gemini Models',
+              bucketId: 'gemini-5h',
+              bucketName: 'Five Hour Limit Remaining',
+              windowType: '5h',
+              modelNames: ['Gemini 4'],
+              remainingPercent: 84,
+              unit: 'percent',
+              resetAtUtc: '2026-12-06T15:00:00Z',
+              availabilityStatus: 'available',
+              dataSource: 'live_cli',
+              fetchedAt: t1,
+              rawDescription: '',
+            },
+          ],
+        },
+      ],
+    });
+    const ing1Res = await worker.fetch(
+      new Request('http://127.0.0.1:8788/api/v1/sync/ingest', {
+        method: 'POST',
+        headers: await signDeviceRequest({
+          method: 'POST',
+          path: '/api/v1/sync/ingest',
+          deviceId: dId,
+          deviceToken: dTok,
+          keyMaterial: v11Key,
+          rawBody: ingest1,
+        }),
+        body: ingest1,
+      }),
+      env,
+    );
+    expect(ing1Res.status).toBe(200);
+
+    // Sync #2: OS Keyring switched to another account -> acp:g-verified-1 becomes switched_away, preserving 84% & t1
+    const t2 = '2026-12-06T10:15:00Z';
+    const ingest2 = JSON.stringify({
+      agentVersion: '1.1.0',
+      syncedAt: t2,
+      accounts: [
+        {
+          externalIdentityKey: 'acp:g-verified-1',
+          displayName: 'Ultra Verified',
+          email: 'verified.ultra@example.invalid',
+          shareEmailToCloud: true,
+          inferredPlanTier: 'ultra',
+          planSource: 'provider_verified',
+          connectionStatus: 'switched_away',
+          quotas: [],
+        },
+      ],
+    });
+    const ing2Res = await worker.fetch(
+      new Request('http://127.0.0.1:8788/api/v1/sync/ingest', {
+        method: 'POST',
+        headers: await signDeviceRequest({
+          method: 'POST',
+          path: '/api/v1/sync/ingest',
+          deviceId: dId,
+          deviceToken: dTok,
+          keyMaterial: v11Key,
+          rawBody: ingest2,
+        }),
+        body: ingest2,
+      }),
+      env,
+    );
+    expect(ing2Res.status).toBe(200);
+
+    const listAfterSwitch = await worker.fetch(
+      new Request('http://127.0.0.1:8788/api/v1/accounts', { headers: authedHeaders() }),
+      env,
+    );
+    const listJson = (await listAfterSwitch.json()) as {
+      accounts: Array<{
+        externalIdentityKey: string;
+        planTier: string;
+        planSource: string;
+        connectionStatus: string;
+        lastSyncedAt: string | null;
+        quotaGroups: Array<{ remainingPercent: number | null }>;
+      }>;
+    };
+    const switchedAcc = listJson.accounts.find((a) => a.externalIdentityKey === 'acp:g-verified-1');
+    expect(switchedAcc).toBeDefined();
+    expect(switchedAcc!.planTier).toBe('ultra');
+    expect(switchedAcc!.planSource).toBe('provider_verified');
+    expect(switchedAcc!.connectionStatus).toBe('switched_away');
+    expect(switchedAcc!.lastSyncedAt).toBe(t1);
+    expect(switchedAcc!.quotaGroups[0]?.remainingPercent).toBe(84);
+  }, 15_000);
 });

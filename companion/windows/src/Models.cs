@@ -37,7 +37,7 @@ namespace AICockpitCompanion
             PollIntervalSeconds = 900;
             Paused = false;
             DisableCreditsQuery = false;
-            EnableCreditsQuery = false;
+            EnableCreditsQuery = true;
             ExperimentalMultiProfileEnabled = false;
             AllowLocalhostHttp = false;
             AgyPathOverride = string.Empty;
@@ -59,6 +59,7 @@ namespace AICockpitCompanion
         public string IdentityVerificationState { get; set; }
         public string DisplayName { get; set; }
         public string PlanTier { get; set; }
+        public string PlanSource { get; set; }
         public bool UseOsKeyring { get; set; }
         public bool ShareEmailToCloud { get; set; }
         public bool DeletedOnCloud { get; set; }
@@ -80,6 +81,7 @@ namespace AICockpitCompanion
             IdentityVerificationState = "none";
             DisplayName = string.Empty;
             PlanTier = "unknown";
+            PlanSource = "unknown";
             UseOsKeyring = false;
             ShareEmailToCloud = false;
             DeletedOnCloud = false;
@@ -125,6 +127,7 @@ namespace AICockpitCompanion
         public string email { get; set; }
         public bool shareEmailToCloud { get; set; }
         public string inferredPlanTier { get; set; }
+        public string planSource { get; set; }
         public string connectionStatus { get; set; }
         public string errorCode { get; set; }
         public string errorMessage { get; set; }
@@ -132,8 +135,18 @@ namespace AICockpitCompanion
 
         public SyncAccountReportDto()
         {
+            planSource = "unknown";
             quotas = new List<SyncQuotaItemDto>();
         }
+    }
+
+    public class PendingCompanionCommandDto
+    {
+        public string id { get; set; }
+        public string commandType { get; set; }
+        public string targetAccountId { get; set; }
+        public string targetIdentityKey { get; set; }
+        public string targetEmail { get; set; }
     }
 
     public class CloudAccountMetadataDto
@@ -173,6 +186,27 @@ namespace AICockpitCompanion
         public static string GenerateOpaqueExternalKey()
         {
             return "acp:" + Guid.NewGuid().ToString("N");
+        }
+
+        public static string ComputeDeterministicIdentityKey(CompanionConfig cfg, string email)
+        {
+            string normEmail = (email ?? string.Empty).Trim().ToLowerInvariant();
+            if (string.IsNullOrEmpty(normEmail)) return GenerateOpaqueExternalKey();
+
+            string salt = string.Empty;
+            if (cfg != null && !string.IsNullOrEmpty(cfg.ProtectedIdentitySalt))
+            {
+                try { salt = SecurityHelper.UnprotectString(cfg.ProtectedIdentitySalt); } catch { }
+            }
+            if (string.IsNullOrEmpty(salt) && cfg != null && !string.IsNullOrEmpty(cfg.DeviceId))
+            {
+                salt = cfg.DeviceId;
+            }
+            if (string.IsNullOrEmpty(salt))
+            {
+                salt = Environment.MachineName ?? "ai-cockpit";
+            }
+            return "acp:g-" + SecurityHelper.ComputeSha256Hex(salt + ":" + normEmail).Substring(0, 24);
         }
 
         public static string GetDecryptedBoundEmail(LocalAccountProfile profile)
@@ -249,17 +283,6 @@ namespace AICockpitCompanion
                             rng.GetBytes(salt);
                         }
                         fresh.ProtectedIdentitySalt = SecurityHelper.ProtectString(Convert.ToBase64String(salt));
-                        fresh.Accounts.Add(new LocalAccountProfile
-                        {
-                            ProfileId = "os-keyring-default",
-                            ExternalIdentityKey = "acp:os-keyring-default",
-                            LegacyExternalIdentityKey = "agy:os-keyring-default",
-                            DisplayName = "Tài khoản Antigravity mặc định",
-                            PlanTier = "unknown",
-                            UseOsKeyring = true,
-                            ShareEmailToCloud = false,
-                            LastStatus = "pending"
-                        });
                         SaveUnlocked(fresh);
                         return fresh;
                     }

@@ -5,6 +5,9 @@ export interface Env {
   DEFAULT_TIMEZONE?: string;
   AUTH_DEV_BYPASS_ENABLED?: string;
   ACCESS_KEY_HASH?: string;
+  GOOGLE_CLIENT_ID?: string;
+  OWNER_EMAIL?: string;
+  LIFEHUB_APP_URL?: string;
   LIFEHUB_SERVICE_TOKEN_HASH?: string;
   LIFEHUB_WEBHOOK_URL?: string;
   LIFEHUB_WEBHOOK_SECRET?: string;
@@ -12,6 +15,6 @@ export interface Env {
 }
 
 export interface AuthPrincipal {
-  kind: 'owner_direct' | 'lifehub_service';
+  kind: 'session' | 'lifehub_service';
   sessionId?: string;
 }

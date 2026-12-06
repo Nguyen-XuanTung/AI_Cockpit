@@ -1,6 +1,7 @@
 import type { AuthPrincipal, Env } from '../env';
 import {
   base64UrlEncode,
+  computeAccessKeyFingerprint,
   timingSafeEqualStrings,
 } from '../infrastructure/accessKey';
 import {
@@ -157,15 +158,39 @@ export async function authenticateRequest(
   request: Request,
   env: Env,
 ): Promise<AuthPrincipal | null> {
-  const authHeader = (request.headers.get('Authorization') ?? '').trim();
-  if (authHeader.length > 0) {
-    if (await authenticateLifehubService(request, env)) {
-      return { kind: 'lifehub_service' };
-    }
-    return null;
+  if (await authenticateLifehubService(request, env)) {
+    return { kind: 'lifehub_service' };
   }
 
-  return { kind: 'owner_direct' };
+  const cookies = parseCookies(request.headers.get('Cookie'));
+  const rawToken = cookies[SESSION_COOKIE_NAME];
+  if (!rawToken) return null;
+
+  const tokenHash = await sha256Base64Url(rawToken);
+  const nowIso = new Date().toISOString();
+  const row = await env.DB.prepare(
+    `SELECT id, auth_key_fp FROM sessions
+     WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?`,
+  )
+    .bind(tokenHash, nowIso)
+    .first<{ id: string; auth_key_fp: string | null }>();
+
+  if (!row) return null;
+
+  if (row.auth_key_fp) {
+    const currentFp = await computeAccessKeyFingerprint(env);
+    if (!currentFp || !timingSafeEqualStrings(row.auth_key_fp, currentFp)) {
+      await env.DB.prepare('UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
+        .bind(nowIso, row.id)
+        .run();
+      return null;
+    }
+  }
+
+  return {
+    kind: 'session',
+    sessionId: row.id,
+  };
 }
 
 export function verifyCsrfAndOrigin(
@@ -189,6 +214,13 @@ export function verifyCsrfAndOrigin(
 
   const fetchSite = (request.headers.get('Sec-Fetch-Site') ?? '').trim().toLowerCase();
   if (fetchSite === 'cross-site') {
+    return false;
+  }
+
+  const cookies = parseCookies(request.headers.get('Cookie'));
+  const cookieCsrf = cookies[CSRF_COOKIE_NAME];
+  const headerCsrf = request.headers.get('X-CSRF-Token');
+  if (!cookieCsrf || !headerCsrf || !timingSafeEqualStrings(cookieCsrf, headerCsrf)) {
     return false;
   }
 
@@ -220,6 +252,8 @@ export function isLifehubServicePathAllowed(pathname: string, method: string): b
   if (pathname.startsWith('/api/v1/accounts/')) return true;
   if (pathname === '/api/v1/devices' && upperMethod === 'GET') return true;
   if (pathname === '/api/v1/devices/pair-code' && upperMethod === 'POST') return true;
+  if (pathname === '/api/v1/devices/commands' && upperMethod === 'POST') return true;
+  if (/^\/api\/v1\/devices\/commands\/[^/]+$/.test(pathname) && upperMethod === 'GET') return true;
   if (
     /^\/api\/v1\/devices\/[^/]+$/.test(pathname) &&
     (upperMethod === 'PATCH' || upperMethod === 'DELETE')

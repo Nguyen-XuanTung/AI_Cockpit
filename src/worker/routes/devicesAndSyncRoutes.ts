@@ -1,4 +1,7 @@
+import type { CompanionCommand } from '../../shared/domain/types';
 import {
+  CompanionCommandCreateSchema,
+  CompanionCommandStatusUpdateSchema,
   DevicePairConsumeSchema,
   DeviceRotateTokenSchema,
   DeviceUpdateSchema,
@@ -56,6 +59,25 @@ async function loadSyncControlState(db: D1Database) {
       planTier: r.plan_tier,
       planSource: r.plan_source,
     })),
+  };
+}
+
+function mapCompanionCommandRow(row: Record<string, unknown>): CompanionCommand {
+  return {
+    id: String(row['id']),
+    deviceId: row['device_id'] ? String(row['device_id']) : null,
+    commandType: row['command_type'] as CompanionCommand['commandType'],
+    targetAccountId: row['target_account_id'] ? String(row['target_account_id']) : null,
+    targetIdentityKey: row['target_identity_key'] ? String(row['target_identity_key']) : null,
+    status: row['status'] as CompanionCommand['status'],
+    statusMessage: String(row['status_message'] ?? ''),
+    resultAccountId: row['result_account_id'] ? String(row['result_account_id']) : null,
+    resultEmail: row['result_email'] ? String(row['result_email']) : null,
+    resultPlanTier: row['result_plan_tier'] ? (String(row['result_plan_tier']) as CompanionCommand['resultPlanTier']) : null,
+    errorCode: row['error_code'] ? String(row['error_code']) : null,
+    createdAt: String(row['created_at']),
+    updatedAt: String(row['updated_at']),
+    expiresAt: String(row['expires_at']),
   };
 }
 
@@ -373,6 +395,146 @@ export async function handlePublicDeviceAndSyncRoutes(
     return jsonResponse({ ok: true });
   }
 
+  if (url.pathname === '/api/v1/sync/poll-commands' && request.method === 'POST') {
+    const rawBody = await request.text();
+    const authRes = await authenticateDeviceSyncRequest(request, env, {
+      requireReplayHeaders: true,
+      rawBody,
+    });
+    if (!authRes.ok) {
+      return errorResponse(authRes.code, authRes.message, authRes.status);
+    }
+
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(
+      `UPDATE sync_devices SET last_seen_at = ?, updated_at = ? WHERE id = ? AND status != 'revoked'`,
+    )
+      .bind(nowIso, nowIso, authRes.device.deviceId)
+      .run();
+
+    await env.DB.prepare(
+      `UPDATE companion_commands SET status = 'expired', status_message = 'Hết thời gian chờ lệnh từ Companion.', updated_at = ?
+       WHERE status = 'pending' AND expires_at <= ?`,
+    )
+      .bind(nowIso, nowIso)
+      .run();
+
+    if (authRes.device.status === 'paused') {
+      return jsonResponse({ ok: true, command: null });
+    }
+
+    const pendingRow = await env.DB.prepare(
+      `SELECT * FROM companion_commands
+       WHERE status = 'pending' AND expires_at > ? AND (device_id IS NULL OR device_id = ?)
+       ORDER BY created_at ASC
+       LIMIT 1`,
+    )
+      .bind(nowIso, authRes.device.deviceId)
+      .first<Record<string, unknown>>();
+
+    if (!pendingRow) {
+      return jsonResponse({ ok: true, command: null });
+    }
+
+    const cmdId = String(pendingRow['id']);
+    const claim = await env.DB.prepare(
+      `UPDATE companion_commands
+       SET status = 'running',
+           device_id = ?,
+           status_message = 'Windows Companion đã nhận lệnh và đang thực thi...',
+           updated_at = ?
+       WHERE id = ? AND status = 'pending'`,
+    )
+      .bind(authRes.device.deviceId, nowIso, cmdId)
+      .run();
+
+    if ((claim.meta.changes ?? 0) === 0) {
+      return jsonResponse({ ok: true, command: null });
+    }
+
+    let targetEmail: string | null = null;
+    if (pendingRow['target_account_id']) {
+      const acc = await env.DB.prepare('SELECT email FROM ai_accounts WHERE id = ?')
+        .bind(String(pendingRow['target_account_id']))
+        .first<{ email: string | null }>();
+      targetEmail = acc?.email ?? null;
+    }
+
+    return jsonResponse({
+      ok: true,
+      command: {
+        id: cmdId,
+        commandType: String(pendingRow['command_type']),
+        targetAccountId: pendingRow['target_account_id'] ? String(pendingRow['target_account_id']) : null,
+        targetIdentityKey: pendingRow['target_identity_key'] ? String(pendingRow['target_identity_key']) : null,
+        targetEmail,
+      },
+    });
+  }
+
+  if (url.pathname === '/api/v1/sync/command-status' && request.method === 'POST') {
+    const rawBody = await request.text();
+    const authRes = await authenticateDeviceSyncRequest(request, env, {
+      requireReplayHeaders: true,
+      rawBody,
+    });
+    if (!authRes.ok) {
+      return errorResponse(authRes.code, authRes.message, authRes.status);
+    }
+
+    let body: unknown = null;
+    try {
+      body = rawBody ? JSON.parse(rawBody) : null;
+    } catch {
+      body = null;
+    }
+    const parsed = CompanionCommandStatusUpdateSchema.safeParse(body);
+    if (!parsed.success) {
+      return errorResponse('VALIDATION_ERROR', 'Trạng thái lệnh Companion không hợp lệ', 400);
+    }
+
+    const d = parsed.data;
+    const nowIso = new Date().toISOString();
+    let resultAccountId: string | null = null;
+    if (d.resultIdentityKey) {
+      const accRow = await env.DB.prepare(
+        'SELECT id FROM ai_accounts WHERE external_identity_key = ? AND deleted_at IS NULL',
+      )
+        .bind(d.resultIdentityKey)
+        .first<{ id: string }>();
+      resultAccountId = accRow?.id ?? null;
+    }
+
+    const res = await env.DB.prepare(
+      `UPDATE companion_commands
+       SET status = ?,
+           status_message = ?,
+           result_account_id = COALESCE(?, result_account_id),
+           result_email = COALESCE(?, result_email),
+           result_plan_tier = COALESCE(?, result_plan_tier),
+           error_code = ?,
+           updated_at = ?
+       WHERE id = ?`,
+    )
+      .bind(
+        d.status,
+        d.statusMessage,
+        resultAccountId,
+        d.resultEmail ?? null,
+        d.resultPlanTier ?? null,
+        d.errorCode ?? null,
+        nowIso,
+        d.commandId,
+      )
+      .run();
+
+    if ((res.meta.changes ?? 0) === 0) {
+      return errorResponse('NOT_FOUND', 'Không tìm thấy lệnh Companion', 404);
+    }
+
+    return jsonResponse({ ok: true });
+  }
+
   return null;
 }
 
@@ -417,6 +579,100 @@ export async function handleProtectedDevicesRoutes(
       .run();
 
     return jsonResponse({ pairCode, expiresAt });
+  }
+
+  if (url.pathname === '/api/v1/devices/commands' && request.method === 'POST') {
+    const body = await request.json().catch(() => null);
+    const parsed = CompanionCommandCreateSchema.safeParse(body);
+    if (!parsed.success) {
+      return errorResponse('VALIDATION_ERROR', 'Lệnh gửi tới Windows Companion không hợp lệ', 400);
+    }
+
+    const activeDevices = await env.DB.prepare(
+      `SELECT id, last_seen_at FROM sync_devices WHERE revoked_at IS NULL AND status = 'active' ORDER BY last_seen_at DESC`,
+    ).all<{ id: string; last_seen_at: string | null }>();
+
+    const nowMs = Date.now();
+    const onlineDevice = activeDevices.results.find((d) => {
+      if (!d.last_seen_at) return false;
+      const seenMs = Date.parse(d.last_seen_at);
+      return Number.isFinite(seenMs) && nowMs - seenMs <= 5 * 60_000;
+    });
+
+    if (!onlineDevice) {
+      return errorResponse(
+        'COMPANION_OFFLINE',
+        'Windows Companion hiện đang ngoại tuyến hoặc tạm dừng. Vui lòng mở Windows Companion trên máy tính trước.',
+        409,
+      );
+    }
+
+    const d = parsed.data;
+    let targetIdentityKey: string | null = null;
+    if (d.targetAccountId) {
+      const targetRow = await env.DB.prepare(
+        'SELECT external_identity_key FROM ai_accounts WHERE id = ? AND deleted_at IS NULL',
+      )
+        .bind(d.targetAccountId)
+        .first<{ external_identity_key: string | null }>();
+      if (!targetRow) {
+        return errorResponse('NOT_FOUND', 'Không tìm thấy tài khoản mục tiêu', 404);
+      }
+      targetIdentityKey = targetRow.external_identity_key;
+    }
+
+    const cmdId = crypto.randomUUID();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + 5 * 60_000).toISOString();
+    await env.DB.prepare(
+      `INSERT INTO companion_commands
+       (id, device_id, command_type, target_account_id, target_identity_key, status, status_message, created_at, updated_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, 'pending', 'Đang chờ Windows Companion nhận lệnh...', ?, ?, ?)`,
+    )
+      .bind(
+        cmdId,
+        onlineDevice.id,
+        d.commandType,
+        d.targetAccountId ?? null,
+        targetIdentityKey,
+        nowIso,
+        nowIso,
+        expiresAt,
+      )
+      .run();
+
+    const row = await env.DB.prepare('SELECT * FROM companion_commands WHERE id = ?')
+      .bind(cmdId)
+      .first<Record<string, unknown>>();
+    return jsonResponse({ command: mapCompanionCommandRow(row!) }, 201);
+  }
+
+  const cmdMatch = /^\/api\/v1\/devices\/commands\/([^/]+)$/.exec(url.pathname);
+  if (cmdMatch && request.method === 'GET') {
+    const cmdId = decodeURIComponent(cmdMatch[1]!);
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(
+      `UPDATE companion_commands
+       SET status = 'expired',
+           status_message = 'Quá thời gian chờ Windows Companion phản hồi.',
+           updated_at = ?
+       WHERE id = ? AND status = 'pending' AND expires_at <= ?`,
+    )
+      .bind(nowIso, cmdId, nowIso)
+      .run();
+
+    const row = await env.DB.prepare('SELECT * FROM companion_commands WHERE id = ?')
+      .bind(cmdId)
+      .first<Record<string, unknown>>();
+    if (!row) {
+      return errorResponse('NOT_FOUND', 'Không tìm thấy lệnh Companion', 404);
+    }
+
+    const cmd = mapCompanionCommandRow(row);
+    if (cmd.status === 'completed' && !cmd.resultAccountId && cmd.targetAccountId) {
+      cmd.resultAccountId = cmd.targetAccountId;
+    }
+    return jsonResponse({ command: cmd });
   }
 
   const devMatch = /^\/api\/v1\/devices\/([^/]+)$/.exec(url.pathname);

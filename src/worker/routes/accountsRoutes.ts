@@ -542,5 +542,26 @@ export async function handleAccountsRoutes(
     return jsonResponse({ ok: true, refreshRequestedAt: nowIso });
   }
 
+  const disconnectMatch = /^\/api\/v1\/accounts\/([^/]+)\/disconnect$/.exec(url.pathname);
+  if (disconnectMatch && request.method === 'POST') {
+    const accountId = decodeURIComponent(disconnectMatch[1]!);
+    const nowIso = new Date().toISOString();
+    const res = await env.DB.prepare(
+      `UPDATE ai_accounts
+       SET connection_status = 'disconnected',
+           disconnected_at = ?,
+           last_error_code = 'USER_DISCONNECTED',
+           last_error_message = 'Người dùng đã ngắt liên kết tài khoản trên bảng điều khiển.',
+           updated_at = ?
+       WHERE id = ? AND deleted_at IS NULL`,
+    )
+      .bind(nowIso, nowIso, accountId)
+      .run();
+    if ((res.meta.changes ?? 0) === 0) {
+      return errorResponse('NOT_FOUND', 'Không tìm thấy tài khoản', 404);
+    }
+    return jsonResponse({ ok: true, disconnectedAt: nowIso });
+  }
+
   return null;
 }

@@ -13,8 +13,8 @@ const REQUIRED_VIEWPORTS = [
   { width: 1920, height: 1080, label: 'desktop-1920' },
 ];
 
-test.describe('AI Cockpit v1.0.1 Multi-Viewport, Scale & Visual Verification', () => {
-  test('verifies 0/1/5/10/20 accounts, 5 viewports, light/dark modes, past-reset copy, disabled status & restore', async ({
+test.describe('AI Cockpit v1.1.0 Multi-Viewport, Scale & Visual Verification', () => {
+  test('verifies 0/1/5/10/20 accounts, 5 viewports, light/dark modes, connect modal, past-reset copy, disabled status & restore', async ({
     page,
   }, testInfo) => {
     const consoleErrors: string[] = [];
@@ -24,6 +24,7 @@ test.describe('AI Cockpit v1.0.1 Multi-Viewport, Scale & Visual Verification', (
     });
 
     await page.goto('/login');
+    await page.getByRole('button', { name: 'Đăng nhập phiên phát triển (localhost)' }).click();
     await expect(page).toHaveURL(/\/$/);
     await expect(page.getByRole('heading', { name: 'Tổng quan hạn mức AI' })).toBeVisible();
 
@@ -31,7 +32,9 @@ test.describe('AI Cockpit v1.0.1 Multi-Viewport, Scale & Visual Verification', (
 
     // Clean any leftover accounts & verify 0-account state
     await page.evaluate(async () => {
-      const headers = { 'Content-Type': 'application/json' };
+      const m = /(?:^|;\s*)ac_csrf=([^;]+)/.exec(document.cookie);
+      const csrf = m ? decodeURIComponent(m[1]!) : '';
+      const headers = { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf };
       await fetch('/api/v1/settings', {
         method: 'PATCH',
         headers,
@@ -60,11 +63,18 @@ test.describe('AI Cockpit v1.0.1 Multi-Viewport, Scale & Visual Verification', (
     await page.reload();
     await expect(page.getByText('Chưa có tài khoản nào được thêm.')).toBeVisible();
 
+    // Verify Connect Google modal offline onboarding state before pairing
+    await page.getByRole('button', { name: 'Thêm tài khoản Google' }).first().click();
+    await expect(page.getByText(/Cần ghép nối Windows Companion/i)).toBeVisible();
+    await page.getByRole('button', { name: 'Đóng' }).click();
+
     // Pair with ECDSA P-256 and ingest scales: 1 -> 5 -> 10 -> 20 accounts
     const pairResult = await page.evaluate(async () => {
+      const m = /(?:^|;\s*)ac_csrf=([^;]+)/.exec(document.cookie);
+      const csrf = m ? decodeURIComponent(m[1]!) : '';
       const pairCodeRes = await fetch('/api/v1/devices/pair-code', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
         body: '{}',
       });
       const { pairCode } = (await pairCodeRes.json()) as { pairCode: string };
@@ -89,7 +99,7 @@ test.describe('AI Cockpit v1.0.1 Multi-Viewport, Scale & Visual Verification', (
           pairCode,
           deviceName: 'E2E-WIN-HOST',
           platform: 'windows',
-          agentVersion: '1.0.1',
+          agentVersion: '1.1.0',
           agyCliVersion: '1.5.25',
           publicKeyJwk: { kty: 'EC', crv: 'P-256', x: pubJwk.x, y: pubJwk.y },
         }),
@@ -172,7 +182,7 @@ test.describe('AI Cockpit v1.0.1 Multi-Viewport, Scale & Visual Verification', (
           });
 
           const rawBody = JSON.stringify({
-            agentVersion: '1.0.1',
+            agentVersion: '1.1.0',
             agyCliVersion: '1.5.25',
             syncedAt: nowIso,
             accounts,
@@ -218,6 +228,12 @@ test.describe('AI Cockpit v1.0.1 Multi-Viewport, Scale & Visual Verification', (
       await expect(page.getByText(`Trạng thái tài khoản (${scale})`)).toBeVisible();
     }
 
+    // Verify Connect Google modal online state after pairing
+    await page.getByRole('button', { name: 'Thêm tài khoản Google' }).first().click();
+    await expect(page.getByText('Windows Companion đang trực tuyến')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Mở đăng nhập Google trên trình duyệt' })).toBeVisible();
+    await page.getByRole('button', { name: 'Hủy' }).click();
+
     await expect(page.getByText('Đã qua mốc reset (chờ đồng bộ mới)').first()).toBeVisible();
     await expect(page.getByText('Tạm vô hiệu hóa').first()).toBeVisible();
 
@@ -235,6 +251,7 @@ test.describe('AI Cockpit v1.0.1 Multi-Viewport, Scale & Visual Verification', (
         expect(overflow, `Overflow on light ${vp.label}`).toBe(false);
         if (vp.label === 'mobile-390' || vp.label === 'desktop-1920') {
           await page.goto('/');
+          await expect(page.getByText('Trạng thái tài khoản (20)')).toBeVisible();
           await page.screenshot({
             path: resolve(
               SCREENSHOT_DIR,

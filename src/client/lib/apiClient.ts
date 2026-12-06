@@ -9,6 +9,17 @@ export class ApiError extends Error {
   }
 }
 
+function getCookie(name: string): string | null {
+  const prefix = `${name}=`;
+  for (const part of document.cookie.split(';')) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(prefix)) {
+      return decodeURIComponent(trimmed.slice(prefix.length));
+    }
+  }
+  return null;
+}
+
 export async function apiFetch<T>(
   path: string,
   init?: RequestInit & { json?: unknown },
@@ -17,6 +28,12 @@ export async function apiFetch<T>(
   const headers = new Headers(init?.headers);
   if (init?.json !== undefined) {
     headers.set('Content-Type', 'application/json');
+  }
+  if (method !== 'GET' && method !== 'HEAD') {
+    const csrf = getCookie('ac_csrf');
+    if (csrf) {
+      headers.set('X-CSRF-Token', csrf);
+    }
   }
 
   const res = await fetch(path, {

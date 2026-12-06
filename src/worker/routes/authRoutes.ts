@@ -1,8 +1,9 @@
 import { z } from 'zod';
 import type { AuthPrincipal, Env } from '../env';
-import { computeAccessKeyFingerprint } from '../infrastructure/accessKey';
+import { verifyGoogleIdToken } from '../infrastructure/googleOidc';
 import { sha256Base64Url } from '../infrastructure/hmac';
 import {
+  authenticateRequest,
   clearSessionCookies,
   createSessionCookies,
   generateRandomToken,
@@ -37,19 +38,88 @@ export async function handlePublicAuthRoutes(
   env: Env,
 ): Promise<Response | null> {
   if (url.pathname === '/api/v1/auth/status' && request.method === 'GET') {
+    const principal = await authenticateRequest(request, env);
+    const lifehubBase = (env.LIFEHUB_APP_URL?.trim() || 'https://lifehub.hanpath.workers.dev').replace(
+      /\/+$/,
+      '',
+    );
+    const googleOidcEnabled = Boolean(env.GOOGLE_CLIENT_ID?.trim() && env.OWNER_EMAIL?.trim());
     return jsonResponse({
-      authenticated: true,
+      authenticated: Boolean(principal),
       accessKeyEnabled: false,
       lifehubSsoEnabled: Boolean(env.LIFEHUB_SERVICE_TOKEN_HASH?.trim()),
-      devLoginEnabled: false,
+      lifehubSsoStartUrl: `${lifehubBase}/api/ai-cockpit/sso-start`,
+      googleOidcEnabled,
+      googleClientId: googleOidcEnabled ? env.GOOGLE_CLIENT_ID!.trim() : null,
+      devLoginEnabled: isLocalDevBypassAllowed(url, env),
       environment: env.ENVIRONMENT ?? 'production',
     });
+  }
+
+  if (url.pathname === '/api/v1/auth/google/oidc' && request.method === 'POST') {
+    const origin = request.headers.get('Origin');
+    if (origin && origin !== url.origin) {
+      return errorResponse('ORIGIN_MISMATCH', 'Nguồn yêu cầu không hợp lệ', 403);
+    }
+
+    const clientId = env.GOOGLE_CLIENT_ID?.trim();
+    const ownerEmail = env.OWNER_EMAIL?.trim();
+    if (!clientId || !ownerEmail) {
+      return errorResponse(
+        'GOOGLE_OIDC_NOT_CONFIGURED',
+        'Đăng nhập Google OIDC chưa được cấu hình trên máy chủ',
+        503,
+      );
+    }
+
+    const ip = request.headers.get('CF-Connecting-IP') ?? 'local';
+    const rl = await checkRateLimit(env.DB, `ac-oidc:${ip}`, 10, 15 * 60_000);
+    if (!rl.allowed) {
+      return errorResponse('RATE_LIMITED', 'Thử lại sau vài phút', 429);
+    }
+
+    const body = await request.json().catch(() => null);
+    const parsed = z
+      .object({
+        credential: z.string().trim().min(20).max(8192),
+        rememberDevice: z.boolean().default(true),
+      })
+      .safeParse(body);
+
+    if (!parsed.success) {
+      return errorResponse('VALIDATION_ERROR', 'Thiếu ID token Google hợp lệ', 400);
+    }
+
+    const verified = await verifyGoogleIdToken({
+      idToken: parsed.data.credential,
+      clientId,
+      expectedOwnerEmail: ownerEmail,
+    });
+    if (!verified.ok) {
+      const status = verified.code === 'FORBIDDEN_OWNER' ? 403 : 401;
+      return errorResponse(verified.code, verified.message, status);
+    }
+
+    const userAgent = request.headers.get('User-Agent') ?? '';
+    const { sessionId, setCookies } = await createSessionCookies({
+      db: env.DB,
+      deviceLabel: `Google (${inferDeviceLabel(userAgent)})`,
+      userAgent,
+      ipHint: ip,
+      isHttps: url.protocol === 'https:',
+      rememberDevice: parsed.data.rememberDevice,
+      authKeyFp: null,
+    });
+
+    const headers = new Headers();
+    for (const c of setCookies) headers.append('Set-Cookie', c);
+    return jsonResponse({ ok: true, sessionId }, 200, headers);
   }
 
   if (url.pathname === '/api/v1/auth/access-key' && request.method === 'POST') {
     return errorResponse(
       'ACCESS_KEY_DISABLED',
-      'AI Cockpit không yêu cầu mã truy cập riêng',
+      'AI Cockpit sử dụng đăng nhập một chạm qua LifeHub hoặc Google OIDC, không dùng mã truy cập riêng.',
       410,
     );
   }
@@ -116,7 +186,6 @@ export async function handlePublicAuthRoutes(
       return errorResponse('INVALID_PAIR_CODE', 'Mã liên kết đã được sử dụng', 401);
     }
 
-    const authKeyFp = await computeAccessKeyFingerprint(env);
     const { sessionId, setCookies } = await createSessionCookies({
       db: env.DB,
       deviceLabel: parsed.data.deviceLabel,
@@ -124,7 +193,7 @@ export async function handlePublicAuthRoutes(
       ipHint: ip,
       isHttps: url.protocol === 'https:',
       rememberDevice: true,
-      authKeyFp,
+      authKeyFp: null,
     });
 
     const headers = new Headers();
@@ -168,7 +237,6 @@ export async function handlePublicAuthRoutes(
       return errorResponse('INVALID_HANDOFF', 'Liên kết đăng nhập đã được sử dụng', 401);
     }
 
-    const authKeyFp = await computeAccessKeyFingerprint(env);
     const userAgent = request.headers.get('User-Agent') ?? '';
     const { sessionId, setCookies } = await createSessionCookies({
       db: env.DB,
@@ -177,7 +245,7 @@ export async function handlePublicAuthRoutes(
       ipHint: ip,
       isHttps: url.protocol === 'https:',
       rememberDevice: true,
-      authKeyFp,
+      authKeyFp: null,
     });
 
     const headers = new Headers();

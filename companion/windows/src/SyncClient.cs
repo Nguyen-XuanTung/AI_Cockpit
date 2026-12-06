@@ -10,7 +10,7 @@ namespace AICockpitCompanion
 {
     internal static class SyncClient
     {
-        public const string AgentVersion = "1.0.2";
+        public const string AgentVersion = "1.1.0";
         public const string ProductionApiHost = "ai-cockpit.hanpath.workers.dev";
         public const string ProductionApiUrl = "https://ai-cockpit.hanpath.workers.dev";
 
@@ -324,6 +324,77 @@ namespace AICockpitCompanion
             catch (Exception ex)
             {
                 errorMsg = SecurityHelper.RedactSensitiveText(ex.Message, true);
+                return false;
+            }
+        }
+
+        public static bool PollPendingCommand(CompanionConfig config, out PendingCompanionCommandDto command)
+        {
+            command = null;
+            if (config == null || string.IsNullOrEmpty(config.DeviceId) || string.IsNullOrEmpty(config.ProtectedDeviceToken))
+            {
+                return false;
+            }
+            try
+            {
+                var req = BuildSignedDeviceRequest(config, "POST", "/api/v1/sync/poll-commands", "{}");
+                var resp = Http.SendAsync(req).Result;
+                if (!resp.IsSuccessStatusCode) return false;
+                string body = resp.Content.ReadAsStringAsync().Result;
+                var dict = Json.DeserializeObject(body) as Dictionary<string, object>;
+                if (dict == null || !dict.ContainsKey("command") || dict["command"] == null) return true;
+                var cmdObj = dict["command"] as Dictionary<string, object>;
+                if (cmdObj == null) return true;
+
+                command = new PendingCompanionCommandDto
+                {
+                    id = cmdObj.ContainsKey("id") ? Convert.ToString(cmdObj["id"]) : string.Empty,
+                    commandType = cmdObj.ContainsKey("commandType") ? Convert.ToString(cmdObj["commandType"]) : string.Empty,
+                    targetAccountId = cmdObj.ContainsKey("targetAccountId") ? Convert.ToString(cmdObj["targetAccountId"]) : string.Empty,
+                    targetIdentityKey = cmdObj.ContainsKey("targetIdentityKey") ? Convert.ToString(cmdObj["targetIdentityKey"]) : string.Empty,
+                    targetEmail = cmdObj.ContainsKey("targetEmail") ? Convert.ToString(cmdObj["targetEmail"]) : string.Empty
+                };
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool UpdateCommandStatus(
+            CompanionConfig config,
+            string commandId,
+            string status,
+            string statusMessage,
+            string resultEmail,
+            string resultPlanTier,
+            string resultIdentityKey,
+            string errorCode)
+        {
+            if (config == null || string.IsNullOrEmpty(config.DeviceId) || string.IsNullOrEmpty(config.ProtectedDeviceToken) || string.IsNullOrEmpty(commandId))
+            {
+                return false;
+            }
+            try
+            {
+                var payload = new Dictionary<string, object>
+                {
+                    { "commandId", commandId },
+                    { "status", status },
+                    { "statusMessage", statusMessage ?? string.Empty },
+                    { "resultEmail", string.IsNullOrEmpty(resultEmail) ? null : resultEmail },
+                    { "resultPlanTier", string.IsNullOrEmpty(resultPlanTier) ? null : resultPlanTier },
+                    { "resultIdentityKey", string.IsNullOrEmpty(resultIdentityKey) ? null : resultIdentityKey },
+                    { "errorCode", string.IsNullOrEmpty(errorCode) ? null : errorCode }
+                };
+                string rawBody = Json.Serialize(payload);
+                var req = BuildSignedDeviceRequest(config, "POST", "/api/v1/sync/command-status", rawBody);
+                var resp = Http.SendAsync(req).Result;
+                return resp.IsSuccessStatusCode;
+            }
+            catch
+            {
                 return false;
             }
         }

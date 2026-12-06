@@ -200,11 +200,11 @@ namespace AICockpitCompanion
                     return 1;
                 }
 
-                // 6. Safe-mode defaults compliance: experimental file-profile mode & /credits query MUST be OFF by default
+                // 6. Safe-mode defaults compliance: experimental file-profile mode MUST be OFF by default; /credits query ON with circuit breaker
                 var safeDefaultCfg = new CompanionConfig();
-                if (safeDefaultCfg.ExperimentalMultiProfileEnabled || safeDefaultCfg.EnableCreditsQuery)
+                if (safeDefaultCfg.ExperimentalMultiProfileEnabled || !safeDefaultCfg.EnableCreditsQuery)
                 {
-                    Console.Error.WriteLine("FAIL: Safe default flags must start disabled");
+                    Console.Error.WriteLine("FAIL: Safe default flags mismatch");
                     return 1;
                 }
                 var nonKeyringProfile = new LocalAccountProfile
@@ -319,8 +319,73 @@ namespace AICockpitCompanion
                     return 1;
                 }
 
+                // 12. ACP tier + identity parsing & Section 7 OS Keyring switch / unlinked isolation
+                string acpUltraJson = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\",\"_meta\":{\"antigravity\":{\"tier\":{\"id\":\"g1-ultra-tier\",\"name\":\"Google AI Ultra\"}}}}}";
+                string acpProJson = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s2\",\"_meta\":{\"antigravity\":{\"tier\":{\"id\":\"g1-pro-tier\",\"name\":\"Google AI Pro\"}}}}}";
+                string acpFreeJson = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s3\",\"_meta\":{\"antigravity\":{\"tier\":{\"id\":\"free-tier\",\"name\":\"Free\"}}}}}";
+                string acpUnauthJson = "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}";
+                string acpLogA = "server_oauth.go:226 OAuth: authenticated successfully as alpha@example.invalid\n";
+                string acpLogB = "server_oauth.go:226 OAuth: authenticated successfully as beta@example.invalid\n";
+
+                var probeUltra = AgyRunner.ParseAcpSessionAndLog(acpUltraJson, acpLogA);
+                var probePro = AgyRunner.ParseAcpSessionAndLog(acpProJson, acpLogA);
+                var probeFree = AgyRunner.ParseAcpSessionAndLog(acpFreeJson, string.Empty);
+                var probeUnauth = AgyRunner.ParseAcpSessionAndLog(acpUnauthJson, string.Empty);
+
+                if (!probeUltra.IsAuthenticated || probeUltra.PlanTier != "ultra" || probeUltra.PlanSource != "provider_verified" || probeUltra.Email != "alpha@example.invalid" ||
+                    probePro.PlanTier != "pro" || probeFree.PlanTier != "free" ||
+                    probeUnauth.IsAuthenticated || probeUnauth.ErrorCode != "AUTH_REQUIRED")
+                {
+                    Console.Error.WriteLine("FAIL: ACP tier or identity parsing mismatch");
+                    return 1;
+                }
+
+                var syncCfg = new CompanionConfig { DeviceId = "dev-selftest" };
+                var sampleOutcome = AgyRunner.ParseUsageAndCredits(sampleUsage, string.Empty, "2026-12-06T10:00:00Z", false);
+                List<SyncAccountReportDto> repList;
+                bool discUnlinked;
+
+                // Connect Account A
+                AgyRunner.ReconcileOsKeyringSync(syncCfg, probeUltra, sampleOutcome, "2026-12-06T10:00:00Z", out repList, out discUnlinked);
+                if (syncCfg.Accounts.Count != 1 || repList.Count != 1 || repList[0].email != "alpha@example.invalid" || repList[0].inferredPlanTier != "ultra" || repList[0].planSource != "provider_verified" || repList[0].connectionStatus != "connected")
+                {
+                    Console.Error.WriteLine("FAIL: Initial ACP OS Keyring connect A failed");
+                    return 1;
+                }
+
+                // Switch CLI to Account B -> B gets connected + quotas, A gets switched_away + ZERO quotas (must not mix B quota into A)
+                var probeProB = AgyRunner.ParseAcpSessionAndLog(acpProJson, acpLogB);
+                AgyRunner.ReconcileOsKeyringSync(syncCfg, probeProB, sampleOutcome, "2026-12-06T10:05:00Z", out repList, out discUnlinked);
+                var repA = repList.Find(r => r.email == "alpha@example.invalid");
+                var repB = repList.Find(r => r.email == "beta@example.invalid");
+                if (repA == null || repB == null || repA.connectionStatus != "switched_away" || repA.quotas.Count != 0 || repB.connectionStatus != "connected" || repB.quotas.Count == 0 || repB.inferredPlanTier != "pro")
+                {
+                    Console.Error.WriteLine("FAIL: Account switch B leaked quota into A or failed switched_away");
+                    return 1;
+                }
+
+                // CLI without email identity -> NEVER attribute to A or B; emit unlinked_cli only
+                AgyRunner.ReconcileOsKeyringSync(syncCfg, probeFree, sampleOutcome, "2026-12-06T10:10:00Z", out repList, out discUnlinked);
+                var unlinked = repList.Find(r => r.externalIdentityKey == "acp:unlinked-cli-session");
+                var alphaBlocked = repList.Find(r => r.email == "alpha@example.invalid");
+                if (unlinked == null || unlinked.connectionStatus != "unlinked_cli" || unlinked.quotas.Count == 0 ||
+                    alphaBlocked == null || alphaBlocked.connectionStatus != "needs_reauth" || alphaBlocked.errorCode != "IDENTITY_UNKNOWN" || alphaBlocked.quotas.Count != 0)
+                {
+                    Console.Error.WriteLine("FAIL: Unknown CLI email identity must isolate to unlinked_cli and protect Gmail accounts");
+                    return 1;
+                }
+
+                // Lost session -> all OS Keyring profiles marked needs_reauth without erasing history
+                var authFailOutcome = new AgyQueryOutcome { Success = false, ConnectionStatus = "needs_reauth", ErrorCode = "AUTH_REQUIRED", ErrorMessage = "Please sign in" };
+                AgyRunner.ReconcileOsKeyringSync(syncCfg, probeUnauth, authFailOutcome, "2026-12-06T10:15:00Z", out repList, out discUnlinked);
+                if (repList.Count != 2 || repList[0].connectionStatus != "needs_reauth" || repList[1].connectionStatus != "needs_reauth" || repList[0].quotas.Count != 0)
+                {
+                    Console.Error.WriteLine("FAIL: Auth loss did not mark accounts needs_reauth safely");
+                    return 1;
+                }
+
                 string agyPath = AgyRunner.FindAgyExecutable(null);
-                Console.WriteLine("SELF_TEST_OK v1.0.2 acl=pass dpapi=pass atomic=pass crash_recovery=pass identity_3state=pass safe_defaults=pass privacy=pass transport=pass p256=pass parser=pass backoff=pass agy_detected=" + (!string.IsNullOrEmpty(agyPath)));
+                Console.WriteLine("SELF_TEST_OK v1.1.0 acl=pass dpapi=pass atomic=pass crash_recovery=pass identity_3state=pass safe_defaults=pass privacy=pass transport=pass p256=pass parser=pass backoff=pass acp_identity_isolation=pass agy_detected=" + (!string.IsNullOrEmpty(agyPath)));
                 return 0;
             }
             catch (Exception ex)

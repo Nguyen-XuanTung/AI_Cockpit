@@ -145,6 +145,7 @@ export function mapAccountRow(
     email: row['email'] ? String(row['email']) : null,
     shareEmailToCloud: Number(row['share_email_to_cloud'] ?? 0) === 1,
     displayName: String(row['display_name']),
+    avatarUrl: row['avatar_url'] ? String(row['avatar_url']) : null,
     avatarIcon: String(row['avatar_icon'] ?? 'Cpu'),
     color: String(row['color'] ?? '#315C49'),
     planTier: (row['plan_tier'] as PlanTier) ?? 'unknown',

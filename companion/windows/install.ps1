@@ -45,7 +45,7 @@ if (-not $NoStartup) {
 $UninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\AICockpitCompanion'
 New-Item -Path $UninstallKey -Force | Out-Null
 Set-ItemProperty -Path $UninstallKey -Name 'DisplayName' -Value 'AI Cockpit Companion'
-Set-ItemProperty -Path $UninstallKey -Name 'DisplayVersion' -Value '1.0.2'
+Set-ItemProperty -Path $UninstallKey -Name 'DisplayVersion' -Value '1.1.0'
 Set-ItemProperty -Path $UninstallKey -Name 'Publisher' -Value 'AI Cockpit'
 Set-ItemProperty -Path $UninstallKey -Name 'InstallLocation' -Value $InstallDir
 Set-ItemProperty -Path $UninstallKey -Name 'UninstallString' -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$InstallDir\uninstall.ps1`""

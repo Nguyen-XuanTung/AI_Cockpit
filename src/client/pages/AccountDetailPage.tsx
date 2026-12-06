@@ -5,19 +5,28 @@ import type {
   SyncLogEntry,
 } from '@shared/domain/types';
 import { useCallback, useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
-import { ArrowLeft, Bell, RefreshCw } from 'lucide-react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import { ArrowLeft, Bell, Link2, RefreshCw, Unlink } from 'lucide-react';
 import { formatVietnamDateTime } from '@shared/domain/quotaTime';
+import { ConnectGoogleModal } from '../components/ConnectGoogleModal';
 import { ManualQuotaModal } from '../components/ManualQuotaModal';
 import { QuotaBar } from '../components/QuotaBar';
 import { QuotaHistoryChart } from '../components/QuotaHistoryChart';
 import { useCockpit } from '../context/CockpitContext';
+import {
+  CONNECTION_STATUS_LABELS,
+  getConnectionToneClass,
+  PLAN_LABELS,
+  PLAN_SOURCE_LABELS,
+} from '../lib/accountLabels';
 import { ApiError, apiFetch } from '../lib/apiClient';
 
 export function AccountDetailPage() {
   const { accountId } = useParams<{ accountId: string }>();
-  const { settings, refreshData } = useCockpit();
+  const navigate = useNavigate();
+  const { overview, settings, refreshData } = useCockpit();
   const timezone = settings?.timezone ?? 'Asia/Ho_Chi_Minh';
+  const companionOnline = overview?.companionOnline ?? false;
 
   const [account, setAccount] = useState<AiAccount | null>(null);
   const [snapshots, setSnapshots] = useState<QuotaSnapshotPoint[]>([]);
@@ -25,6 +34,7 @@ export function AccountDetailPage() {
   const [prefs, setPrefs] = useState<AccountNotificationPrefs | null>(null);
   const [loading, setLoading] = useState(true);
   const [manualOpen, setManualOpen] = useState(false);
+  const [connectOpen, setConnectOpen] = useState(false);
   const [notesDraft, setNotesDraft] = useState('');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -105,12 +115,34 @@ export function AccountDetailPage() {
 
   async function handleRequestRefresh() {
     if (!account) return;
+    if (companionOnline) {
+      try {
+        await apiFetch('/api/v1/devices/commands', {
+          method: 'POST',
+          json: { commandType: 'refresh_now', targetAccountId: account.id },
+        });
+        setStatusMessage('Đã gửi lệnh làm mới ngay tới Windows Companion.');
+        return;
+      } catch (err) {
+        if (!(err instanceof ApiError && err.status === 409)) {
+          setError(err instanceof ApiError ? err.message : 'Không gửi được lệnh làm mới');
+          return;
+        }
+      }
+    }
     await apiFetch(`/api/v1/accounts/${encodeURIComponent(account.id)}/request-refresh`, {
       method: 'POST',
       json: {},
     });
     setStatusMessage('Đã đánh dấu yêu cầu làm mới cho lần đồng bộ tiếp theo.');
     await loadDetail();
+  }
+
+  async function handleDeleteAccount() {
+    if (!account) return;
+    await apiFetch(`/api/v1/accounts/${encodeURIComponent(account.id)}`, { method: 'DELETE' });
+    await refreshData();
+    navigate('/accounts');
   }
 
   if (loading) {
@@ -151,14 +183,15 @@ export function AccountDetailPage() {
           <div>
             <h1 className="text-2xl font-bold tracking-tight">{account.displayName}</h1>
             <p className="text-xs text-[var(--muted)]">
-              {account.email ?? 'Ẩn email trên cloud'} · Gói{' '}
-              {account.planTier === 'paid'
-                ? 'TRẢ PHÍ'
-                : account.planTier === 'unknown'
-                  ? 'CHƯA RÕ'
-                  : account.planTier.toUpperCase()}{' '}
-              ({account.planSource === 'user_declared' ? 'tự khai báo' : account.planSource === 'inferred' ? 'từ CLI' : account.planSource}) · Nhóm{' '}
+              {account.email ?? 'Ẩn email trên đám mây'} · Gói{' '}
+              {PLAN_LABELS[account.planTier] ?? account.planTier} ({PLAN_SOURCE_LABELS[account.planSource] ?? account.planSource}) · Nhóm{' '}
               {account.accountGroup}
+            </p>
+            <p className={`mt-0.5 text-xs ${getConnectionToneClass(account.connectionStatus, account.isStale)}`}>
+              Trạng thái: {CONNECTION_STATUS_LABELS[account.connectionStatus] ?? account.connectionStatus}
+              {account.lastLiveDataAt || account.lastSyncedAt
+                ? ` · Đồng bộ gần nhất: ${formatVietnamDateTime(account.lastLiveDataAt ?? account.lastSyncedAt!, timezone)}`
+                : ''}
             </p>
           </div>
         </div>
@@ -166,10 +199,22 @@ export function AccountDetailPage() {
         <div className="flex flex-wrap gap-2">
           <button type="button" className="ac-btn-secondary" onClick={() => void handleRequestRefresh()}>
             <RefreshCw size={15} />
-            <span>Yêu cầu làm mới</span>
+            <span>Làm mới</span>
           </button>
-          <button type="button" className="ac-btn-primary" onClick={() => setManualOpen(true)}>
+          <button type="button" className="ac-btn-primary" onClick={() => setConnectOpen(true)}>
+            <Link2 size={15} />
+            <span>Kết nối lại</span>
+          </button>
+          <button type="button" className="ac-btn-secondary" onClick={() => setManualOpen(true)}>
             Cập nhật thủ công
+          </button>
+          <button
+            type="button"
+            className="ac-btn-secondary text-[var(--danger)]"
+            onClick={() => void handleDeleteAccount()}
+          >
+            <Unlink size={15} />
+            <span>Xóa liên kết</span>
           </button>
         </div>
       </div>
@@ -327,6 +372,18 @@ export function AccountDetailPage() {
           </div>
         </section>
       </div>
+
+      <ConnectGoogleModal
+        open={connectOpen}
+        onClose={() => setConnectOpen(false)}
+        onCompleted={async () => {
+          await loadDetail();
+          await refreshData();
+        }}
+        companionOnline={companionOnline}
+        targetAccount={account}
+        timezone={timezone}
+      />
 
       <ManualQuotaModal
         open={manualOpen}

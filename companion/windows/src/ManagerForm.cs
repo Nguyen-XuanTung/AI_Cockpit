@@ -30,7 +30,7 @@ namespace AICockpitCompanion
         public ManagerForm(TrayAppContext app)
         {
             _app = app;
-            Text = "AI Cockpit Companion v1.0.2";
+            Text = "AI Cockpit Companion v1.1.0";
             Width = 800;
             Height = 540;
             MinimumSize = new Size(660, 460);
@@ -183,11 +183,26 @@ namespace AICockpitCompanion
             _creditsCheck.Enabled = !cfgSnapshot.DisableCreditsQuery;
             _startupCheck.Checked = IsWindowsStartupEnabled();
             _safeModeLabel.Text = cfgSnapshot.ExperimentalMultiProfileEnabled
-                ? "Cảnh báo: Chế độ đa hồ sơ dùng AGY_CLI_FORCE_FILE_TOKEN_STORAGE đang bật (--enable-experimental-file-profiles)."
-                : "Chế độ an toàn mặc định: chỉ dùng agy.exe usage --json qua OS Keyring chính thức của Google (không đọc token OAuth). Các tài khoản khác theo dõi qua CLI hoặc nhập thủ công trên web.";
+                ? "Cảnh báo: Chế độ đa hồ sơ thử nghiệm đang bật (--enable-experimental-file-profiles)."
+                : "Đang chạy nền đồng bộ qua Antigravity CLI/ACP chính thức (OS Keyring). Hãy nhấn Thêm tài khoản Google ngay trên web dashboard.";
 
             bool paired = !string.IsNullOrEmpty(cfgSnapshot.DeviceId);
             _revokeBtn.Enabled = paired;
+            if (!paired && string.IsNullOrWhiteSpace(_pairCodeBox.Text))
+            {
+                try
+                {
+                    if (Clipboard.ContainsText())
+                    {
+                        string clip = Clipboard.GetText().Trim();
+                        if (SyncClient.IsValidPairCode(clip))
+                        {
+                            _pairCodeBox.Text = clip;
+                        }
+                    }
+                }
+                catch { }
+            }
             _pairStatusLabel.Text = paired
                 ? "Đã liên kết thiết bị " + cfgSnapshot.DeviceId + (string.IsNullOrEmpty(cfgSnapshot.LastSyncAtUtc) ? "" : " | Đồng bộ cuối: " + cfgSnapshot.LastSyncAtUtc)
                 : "Chưa ghép nối. Vào AI Cockpit > Kết nối > Tạo mã (WIN-XXXXX-XXXXX) rồi dán vào ô bên trên.";
@@ -298,6 +313,7 @@ namespace AICockpitCompanion
                     _pairCodeBox.Text = string.Empty;
                     RefreshUi();
                     Task.Run(() => _app.TriggerSyncNow(true));
+                    BeginInvoke(new Action(() => Hide()));
                 }));
             });
         }
@@ -445,6 +461,7 @@ namespace AICockpitCompanion
                     }
                     RefreshUi();
                     Task.Run(() => _app.TriggerSyncNow(true));
+                    BeginInvoke(new Action(() => Hide()));
                 }));
             });
         }
@@ -626,6 +643,7 @@ namespace AICockpitCompanion
                     }
                     RefreshUi();
                     Task.Run(() => _app.TriggerSyncNow(true));
+                    BeginInvoke(new Action(() => Hide()));
                 }));
             });
         }

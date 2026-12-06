@@ -106,7 +106,9 @@ export function ConnectionsPage() {
             <li>Tải và cài đặt Windows Companion từ GitHub Releases (ứng dụng tự phát hiện agy.exe trên máy).</li>
             <li>Nếu chưa có Antigravity CLI, nhấn liên kết cài chính thức từ Google trong ứng dụng Companion.</li>
             <li>Nhấn Tạo mã ghép nối bên trên và dán mã WIN-XXXXX-XXXXX vào Windows Companion.</li>
-            <li>Mặc định Companion chỉ dùng agy.exe usage --json qua OS Keyring chính thức của Google cho tài khoản đang đăng nhập (không đọc/trích xuất token OAuth); các tài khoản bổ sung theo dõi qua CLI chính thức hoặc nhập snapshot thủ công trên web.</li>
+            <li>
+              Nhấn <strong>Thêm tài khoản Google</strong> trên bảng điều khiển để mở đăng nhập Google chính thức trong trình duyệt qua <code>agy.exe acp</code>. Companion tự nhận diện email, gói đăng ký và hạn mức mà không đọc/trích xuất token OAuth. Các Gmail thêm trước đó giữ nguyên dữ liệu đã đồng bộ với trạng thái <em>Đã chuyển tài khoản CLI</em>.
+            </li>
           </ol>
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <div className="flex items-center gap-2 text-[var(--text-secondary)]">
@@ -130,7 +132,7 @@ export function ConnectionsPage() {
                 rel="noopener noreferrer"
                 className="ac-btn-secondary min-h-[36px] px-3 text-xs no-underline"
               >
-                Tải Windows Companion (v1.0.2)
+                Tải Windows Companion (v1.1.0)
               </a>
             </div>
           </div>

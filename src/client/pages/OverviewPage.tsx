@@ -1,23 +1,77 @@
+import type { AiAccount } from '@shared/domain/types';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AlertTriangle, CheckCircle2, Plus, RefreshCw } from 'lucide-react';
 import { formatVietnamDateTime } from '@shared/domain/quotaTime';
+import { AccountCard } from '../components/AccountCard';
 import { AccountFormModal } from '../components/AccountFormModal';
+import { ConnectGoogleModal } from '../components/ConnectGoogleModal';
 import { QuotaBar } from '../components/QuotaBar';
+import { CONNECTION_STATUS_LABELS, PLAN_LABELS } from '../lib/accountLabels';
+import { ApiError, apiFetch } from '../lib/apiClient';
 import { useCockpit } from '../context/CockpitContext';
-
-const PLAN_LABELS: Record<string, string> = {
-  ultra: 'Ultra',
-  pro: 'Pro',
-  paid: 'Trả phí',
-  free: 'Free',
-  unknown: 'Chưa rõ',
-};
 
 export function OverviewPage() {
   const { overview, accounts, recentAlerts, settings, loading, refreshData } = useCockpit();
-  const [addOpen, setAddOpen] = useState(false);
+  const [connectOpen, setConnectOpen] = useState(false);
+  const [reconnectTarget, setReconnectTarget] = useState<AiAccount | null>(null);
+  const [manualCreateOpen, setManualCreateOpen] = useState(false);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [busyAccountId, setBusyAccountId] = useState<string | null>(null);
   const timezone = settings?.timezone ?? 'Asia/Ho_Chi_Minh';
+  const companionOnline = overview?.companionOnline ?? false;
+
+  async function handleRefreshAccount(acc: AiAccount) {
+    setBusyAccountId(acc.id);
+    setStatusMessage(null);
+    try {
+      if (companionOnline) {
+        try {
+          await apiFetch('/api/v1/devices/commands', {
+            method: 'POST',
+            json: { commandType: 'refresh_now', targetAccountId: acc.id },
+          });
+          setStatusMessage(
+            `Đã gửi lệnh làm mới ngay cho ${acc.displayName} tới Windows Companion.`,
+          );
+          return;
+        } catch (err) {
+          if (!(err instanceof ApiError && err.status === 409)) {
+            throw err;
+          }
+        }
+      }
+      await apiFetch(`/api/v1/accounts/${encodeURIComponent(acc.id)}/request-refresh`, {
+        method: 'POST',
+        json: {},
+      });
+      setStatusMessage(
+        `Đã đánh dấu làm mới ${acc.displayName} cho lần đồng bộ Windows Companion tiếp theo.`,
+      );
+      await refreshData();
+    } catch (err) {
+      setStatusMessage(
+        err instanceof ApiError ? err.message : `Không thể làm mới ${acc.displayName}.`,
+      );
+    } finally {
+      setBusyAccountId(null);
+    }
+  }
+
+  async function handleDeleteAccount(acc: AiAccount) {
+    setBusyAccountId(acc.id);
+    try {
+      await apiFetch(`/api/v1/accounts/${encodeURIComponent(acc.id)}`, { method: 'DELETE' });
+      setStatusMessage(`Đã gỡ liên kết ${acc.displayName} (có thể khôi phục trong Tài khoản đã xóa).`);
+      await refreshData();
+    } catch (err) {
+      setStatusMessage(
+        err instanceof ApiError ? err.message : `Không thể gỡ liên kết ${acc.displayName}.`,
+      );
+    } finally {
+      setBusyAccountId(null);
+    }
+  }
 
   const attentionAccounts = accounts.filter(
     (a) =>
@@ -50,12 +104,28 @@ export function OverviewPage() {
             <RefreshCw size={15} className={loading ? 'animate-spin' : ''} />
             <span>Làm mới</span>
           </button>
-          <button type="button" className="ac-btn-primary" onClick={() => setAddOpen(true)}>
+          <button
+            type="button"
+            className="ac-btn-primary"
+            onClick={() => {
+              setReconnectTarget(null);
+              setConnectOpen(true);
+            }}
+          >
             <Plus size={16} />
-            <span>Thêm tài khoản</span>
+            <span>Thêm tài khoản Google</span>
           </button>
         </div>
       </div>
+
+      {statusMessage ? (
+        <div
+          role="status"
+          className="rounded-xl border border-[var(--primary)] bg-[var(--primary-soft)] px-3.5 py-2 text-xs text-[var(--primary)]"
+        >
+          {statusMessage}
+        </div>
+      ) : null}
 
       <section className="grid grid-cols-2 gap-3 lg:grid-cols-6" aria-label="Số liệu tổng hợp">
         <div className="ac-panel p-4">
@@ -135,7 +205,9 @@ export function OverviewPage() {
                     {acc.displayName}
                   </Link>
                   <span className="text-xs font-medium text-[var(--danger)]">
-                    {acc.connectionStatus === 'needs_reauth' ? 'Cần đăng nhập lại' : PLAN_LABELS[acc.planTier]}
+                    {acc.connectionStatus === 'needs_reauth' || acc.connectionStatus === 'error'
+                      ? CONNECTION_STATUS_LABELS[acc.connectionStatus]
+                      : PLAN_LABELS[acc.planTier]}
                   </span>
                 </div>
                 <div className="space-y-1.5">
@@ -146,6 +218,21 @@ export function OverviewPage() {
                       <QuotaBar key={g.id} group={g} timezone={timezone} compact />
                     ))}
                 </div>
+                {acc.connectionStatus === 'needs_reauth' ||
+                acc.connectionStatus === 'switched_away' ? (
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      className="ac-btn-secondary min-h-[32px] px-2.5 text-xs"
+                      onClick={() => {
+                        setReconnectTarget(acc);
+                        setConnectOpen(true);
+                      }}
+                    >
+                      Kết nối lại
+                    </button>
+                  </div>
+                ) : null}
               </div>
             ))}
           </div>
@@ -166,12 +253,19 @@ export function OverviewPage() {
           <div className="ac-subtle space-y-3 p-5 text-sm">
             <p className="font-medium">Chưa có tài khoản nào được thêm.</p>
             <p className="text-xs text-[var(--muted)]">
-              Nhấn Thêm tài khoản để tạo nhãn quản lý, sau đó ghép nối Windows Companion tại mục Kết nối để đồng bộ hạn mức trực tiếp từ Google Antigravity CLI chính thức.
+              Nhấn Thêm tài khoản Google để ghép nối Windows Companion (nếu chưa ghép nối) và mở đăng nhập Google chính thức. AI Cockpit sẽ tự nhận diện email, gói đăng ký và hạn mức Antigravity.
             </p>
             <div className="flex flex-wrap gap-2">
-              <button type="button" className="ac-btn-primary" onClick={() => setAddOpen(true)}>
+              <button
+                type="button"
+                className="ac-btn-primary"
+                onClick={() => {
+                  setReconnectTarget(null);
+                  setConnectOpen(true);
+                }}
+              >
                 <Plus size={15} />
-                <span>Thêm tài khoản đầu tiên</span>
+                <span>Thêm tài khoản Google</span>
               </button>
               <Link to="/connections" className="ac-btn-secondary no-underline">
                 Cài đặt kết nối Windows
@@ -181,41 +275,19 @@ export function OverviewPage() {
         ) : (
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             {accounts.map((acc) => (
-              <Link
+              <AccountCard
                 key={acc.id}
-                to={`/accounts/${encodeURIComponent(acc.id)}`}
-                className="block rounded-xl border border-[var(--border)] p-3.5 no-underline transition-colors hover:border-[var(--border-strong)]"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span
-                      className="h-3 w-3 shrink-0 rounded-full"
-                      style={{ backgroundColor: acc.color }}
-                    />
-                    <span className="truncate font-semibold text-[var(--text)]">
-                      {acc.displayName}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2 text-xs text-[var(--muted)]">
-                    <span>{PLAN_LABELS[acc.planTier]}</span>
-                    {acc.isStale ? (
-                      <span className="text-[var(--warning)]">Dữ liệu cũ</span>
-                    ) : null}
-                  </div>
-                </div>
-                {acc.email ? (
-                  <div className="mt-0.5 truncate text-xs text-[var(--muted)]">{acc.email}</div>
-                ) : null}
-                <div className="mt-3 space-y-2">
-                  {acc.quotaGroups.length === 0 ? (
-                    <div className="text-xs text-[var(--muted)]">Chưa có dữ liệu hạn mức</div>
-                  ) : (
-                    acc.quotaGroups.slice(0, 3).map((g) => (
-                      <QuotaBar key={g.id} group={g} timezone={timezone} compact />
-                    ))
-                  )}
-                </div>
-              </Link>
+                account={acc}
+                timezone={timezone}
+                compact
+                busyAction={busyAccountId === acc.id}
+                onRefresh={handleRefreshAccount}
+                onReconnect={(target) => {
+                  setReconnectTarget(target);
+                  setConnectOpen(true);
+                }}
+                onDelete={handleDeleteAccount}
+              />
             ))}
           </div>
         )}
@@ -245,10 +317,23 @@ export function OverviewPage() {
         </section>
       ) : null}
 
+      <ConnectGoogleModal
+        open={connectOpen}
+        onClose={() => {
+          setConnectOpen(false);
+          setReconnectTarget(null);
+        }}
+        onCompleted={refreshData}
+        companionOnline={companionOnline}
+        targetAccount={reconnectTarget}
+        timezone={timezone}
+        onOpenManualCreate={() => setManualCreateOpen(true)}
+      />
+
       <AccountFormModal
-        open={addOpen}
+        open={manualCreateOpen}
         account={null}
-        onClose={() => setAddOpen(false)}
+        onClose={() => setManualCreateOpen(false)}
         onSaved={refreshData}
       />
     </div>

@@ -12,6 +12,8 @@ export type DataSource = 'live_cli' | 'cached' | 'manual' | 'gcp_api';
 export type ConnectionStatus =
   | 'connected'
   | 'stale'
+  | 'switched_away'
+  | 'unlinked_cli'
   | 'needs_reauth'
   | 'error'
   | 'offline'
@@ -69,6 +71,7 @@ export interface AiAccount {
   email: string | null;
   shareEmailToCloud: boolean;
   displayName: string;
+  avatarUrl?: string | null;
   avatarIcon: string;
   color: string;
   planTier: PlanTier;
@@ -92,6 +95,26 @@ export interface AiAccount {
   quotaGroups: QuotaGroupState[];
   isStale?: boolean;
   notificationPrefs?: AccountNotificationPrefs;
+}
+
+export type CompanionCommandType = 'connect_google_account' | 'reauth_account' | 'refresh_now';
+export type CompanionCommandStatus = 'pending' | 'running' | 'completed' | 'failed' | 'expired';
+
+export interface CompanionCommand {
+  id: string;
+  deviceId: string | null;
+  commandType: CompanionCommandType;
+  targetAccountId: string | null;
+  targetIdentityKey: string | null;
+  status: CompanionCommandStatus;
+  statusMessage: string;
+  resultAccountId: string | null;
+  resultEmail: string | null;
+  resultPlanTier: PlanTier | null;
+  errorCode: string | null;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: string;
 }
 
 export interface QuotaSnapshotPoint {

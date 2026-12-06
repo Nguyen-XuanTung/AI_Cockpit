@@ -4,8 +4,10 @@ Bảng điều khiển cá nhân theo dõi hạn mức sử dụng Google Antigr
 
 ## Tính năng chính
 
-- Quản lý tập trung nhiều tài khoản Google (không giới hạn ở 10 tài khoản) với tên hiển thị, nhóm, màu nhận diện, thẻ, ghi chú, định danh mờ `acp:<uuid>` (không lộ email khi tắt chia sẻ) và thứ tự tùy chỉnh.
-- Truy vấn hạn mức Antigravity bằng Google Antigravity CLI nguyên bản (`agy.exe usage --json`) ở chế độ an toàn mặc định: sử dụng kho credential chính thức của Google (OS Keyring), không đọc hoặc trích xuất file token OAuth. Các tài khoản Google bổ sung có thể theo dõi qua nhập snapshot thủ công trên web hoặc dùng CLI chính thức.
+- Quản lý tập trung nhiều tài khoản Google với tên hiển thị, email (tùy chọn ẩn/hiện trên đám mây), nhóm, màu nhận diện, thẻ, ghi chú, định danh mờ `acp:<hash>` và thứ tự tùy chỉnh.
+- Kết nối trực tiếp qua luồng đăng nhập Google chính thức trên trình duyệt bằng Antigravity CLI ACP (`agy.exe acp --disable-telemetry`) ngay khi nhấn **Thêm tài khoản Google** trên web AI Cockpit hoặc LifeHub: tự động nhận diện email, gói đăng ký (`Free`, `Pro`, `Ultra` qua `_meta.antigravity.tier`) với trạng thái xác minh `provider_verified`, cùng hạn mức (`agy.exe usage --json`) và số dư `Google AI Credits` (`agy.exe -p /credits --output-format json`).
+- Mặc định chỉ dùng kho credential OS Keyring chính thức của Google, không đọc/trích xuất file token OAuth và không bật chế độ đa hồ sơ file thử nghiệm. Khi chuyển sang tài khoản Gmail khác, tài khoản trước đó tự chuyển sang `switched_away` và vẫn giữ nguyên hạn mức, gói và mốc reset gần nhất đã đồng bộ.
+- Xác thực truy cập fail-closed (`401` mặc định) thông qua LifeHub SSO một bước (`/api/ai-cockpit/sso-start`) hoặc Google OIDC (`@react`/`GIS` + xác minh RS256 JWKS trên Worker), không cần nhập mã truy cập riêng khi dùng cùng LifeHub.
 - Phân tách rõ các nhóm dữ liệu: Antigravity Quota (5 giờ và tuần theo nhóm mô hình), Google AI Credits, Gemini Web (nhập thủ công) và Gemini API (Google Cloud).
 - Hiển thị thời điểm reset theo múi giờ Việt Nam (`Asia/Ho_Chi_Minh`) kèm đếm ngược và phân biệt rõ dữ liệu trực tiếp, dữ liệu đệm khi máy Windows tắt và dữ liệu thủ công.
 - Biểu đồ lịch sử 24 giờ, 7 ngày, 30 ngày, ghi nhận các lần reset quan sát được và xuất JSON/CSV an toàn.
@@ -20,32 +22,33 @@ Bảng điều khiển cá nhân theo dõi hạn mức sử dụng Google Antigr
 ## Kiến trúc tổng quan
 
 1. `src/shared`: Kiểu dữ liệu, schema Zod, chuẩn hóa múi giờ Việt Nam, adapter nhà cung cấp quota (`antigravityCliProvider`, `manualQuotaProvider`, `geminiApiProvider`) và bộ đánh giá cảnh báo.
-2. `src/worker`: Cloudflare Worker + D1 REST API (`/api/v1/*`), mở truy cập trực tiếp cho bảng điều khiển kèm kiểm tra Origin chống CSRF, liên kết dịch vụ LifeHub, xác thực thiết bị Companion bằng chữ ký ECDSA P-256 chống phát lại và dọn dẹp dữ liệu định kỳ.
+2. `src/worker`: Cloudflare Worker + D1 REST API (`/api/v1/*`), xác thực fail-closed qua session LifeHub SSO / Google OIDC kèm CSRF double-submit và kiểm tra Origin, liên kết dịch vụ LifeHub, hàng đợi lệnh Web-to-Companion (`/api/v1/devices/commands`), xác thực thiết bị Companion bằng chữ ký ECDSA P-256 chống phát lại và dọn dẹp dữ liệu định kỳ.
 3. `src/client`: Giao diện React + Vite + Tailwind CSS cho desktop và điện thoại (chế độ sáng/tối).
 4. `companion/windows`: Ứng dụng khay hệ thống Windows gọn nhẹ biên dịch từ C# (.NET Framework), mặc định chạy `agy.exe usage --json` với OS Keyring chính thức của Google và chỉ lưu trạng thái cục bộ tối thiểu.
 
 ## Cài đặt và sử dụng nhanh
 
-1. Mở dashboard web AI Cockpit hoặc mở mục **AI Cockpit** trong LifeHub.
-2. Tải gói `AI-Cockpit-Companion-Windows-x64.zip` từ GitHub Releases, giải nén và chạy `install.ps1` (hoặc chạy trực tiếp `AICockpitCompanion.exe`).
-3. Tại mục **Kết nối** trên dashboard, nhấn **Tạo mã ghép nối** và nhập vào Windows Companion.
-4. Trong Windows Companion, nhấn **Thêm hồ sơ OS Keyring chính thức...** để gắn hồ sơ với `agy.exe` qua OS Keyring chính thức của Google (đăng nhập bằng `agy auth login` nếu chưa đăng nhập). Các tài khoản Google khác có thể tạo và cập nhật bằng **Nhập snapshot thủ công** ngay trên web dashboard.
+1. Mở dashboard web AI Cockpit (tự động chuyển SSO qua LifeHub hoặc đăng nhập Google OIDC) hoặc mở mục **AI Cockpit** ngay trong LifeHub.
+2. Tải gói `AI-Cockpit-Companion-Windows-x64.zip` (`v1.1.0`) từ GitHub Releases, giải nén và chạy `install.ps1` (hoặc chạy trực tiếp `AICockpitCompanion.exe`).
+3. Nhấn **Thêm tài khoản Google** trên dashboard (hoặc mục **Kết nối** -> **Tạo mã ghép nối**) để hoàn tất ghép nối Windows Companion một lần duy nhất (`WIN-XXXXX-XXXXX`).
+4. Sau khi Companion trực tuyến, nhấn **Thêm tài khoản Google** -> **Mở đăng nhập Google trên trình duyệt**, chọn Gmail chính thức và xác nhận. AI Cockpit tự nhận diện email, gói và hạn mức Antigravity; lặp lại cho các tài khoản tiếp theo.
 
 Chi tiết vận hành xem tại [Hướng dẫn sử dụng (Tiếng Việt)](docs/USER_GUIDE_VI.md).
 
 ## Giới hạn của nguồn quota
 
 - Google hiện không cung cấp REST API đám mây công khai cho hạn mức tiêu dùng Antigravity cá nhân. Khi máy Windows tắt, dashboard và LifeHub hiển thị bản đệm gần nhất kèm nhãn dữ liệu cũ và đếm ngược đến mốc reset đã biết.
+- `agy.exe` dùng duy nhất kho credential OS Keyring toàn cục theo tài khoản Windows (không hỗ trợ đa hồ sơ độc lập chính thức và thử nghiệm bằng biến môi trường riêng tư không được áp dụng mặc định). Vì vậy Companion chỉ đồng bộ trực tiếp tài khoản đang đăng nhập gần nhất trên OS Keyring; các tài khoản Google đã kết nối trước đó được giữ lại nguyên vẹn hạn mức ở trạng thái `switched_away` cho tới khi người dùng nhấn **Kết nối lại** để làm mới.
 - `agy usage --json` trả về phần trăm còn lại (`remaining_fraction`) theo nhóm mô hình và mốc reset, không cung cấp tổng số token tối đa.
-- `agy usage --json` phân biệt được nhóm Free (chỉ có chu kỳ tuần) với nhóm trả phí (`paid`, có chu kỳ 5 giờ và mô hình đối tác), nhưng không phân tách tự động giữa Google AI Pro và Ultra 5x/20x; người dùng có thể chọn gói trực tiếp trên giao diện (nhãn tự khai báo được giữ ưu tiên).
-- `agy.exe` (`v1.5.25`) chạy mặc định ở chế độ chỉ đọc (`agy usage --json`) với kho credential OS Keyring chính thức của Google; truy vấn `/credits` và chế độ đa hồ sơ file thử nghiệm đều tắt mặc định do Google chưa xác nhận hỗ trợ chính thức trong điều khoản/tài liệu công khai. Khi đối chiếu danh tính tài khoản, hệ thống phân biệt 3 trạng thái `Match`, `Mismatch` và `Unknown`, không tự động ghi đè khi không xác định được danh tính. Chi tiết xem tại [Báo cáo xử lý kiểm toán độc lập](docs/INDEPENDENT_AUDIT_RESOLUTION.md).
+- Gói dịch vụ (`Free`, `Pro`, `Ultra`) được đọc từ `_meta.antigravity.tier` qua `agy.exe acp --disable-telemetry` (`session/new`) ở mức `provider_verified` khi phiên CLI hợp lệ; trường hợp chưa mở được phiên ACP sẽ suy đoán từ cửa sổ `usage` (`free`/`paid`) hoặc cho phép người dùng bổ sung thủ công.
+- `agy.exe` (`v1.5.25`) chạy với `--disable-telemetry`, không đọc/trích xuất token OAuth và không gửi prompt suy luận LLM để đo quota; `/credits` chạy qua `agy -p /credits --output-format json` với bộ ngắt mạch tự động khi gặp lỗi liên tiếp. Chi tiết xem tại [Báo cáo xử lý kiểm toán độc lập](docs/INDEPENDENT_AUDIT_RESOLUTION.md).
 - `gemini.google.com` bản web tiêu dùng chưa có API công khai nên tách riêng ở mục nhập thủ công.
 
 Xem phân tích đầy đủ tại [Nghiên cứu nguồn quota](docs/QUOTA_PROVIDER_RESEARCH.md).
 
 ## Tài liệu chi tiết
 
-- [Báo cáo xử lý kiểm toán độc lập (v1.0.2)](docs/INDEPENDENT_AUDIT_RESOLUTION.md)
+- [Báo cáo xử lý kiểm toán độc lập](docs/INDEPENDENT_AUDIT_RESOLUTION.md)
 - [Kiến trúc hệ thống](docs/ARCHITECTURE.md)
 - [Đánh giá bảo mật](docs/SECURITY_REVIEW.md)
 - [Nghiên cứu nguồn quota](docs/QUOTA_PROVIDER_RESEARCH.md)

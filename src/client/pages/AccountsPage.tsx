@@ -5,6 +5,7 @@ import {
   ArrowDown,
   ArrowUp,
   Edit3,
+  Link2,
   Plus,
   RefreshCw,
   Search,
@@ -12,41 +13,23 @@ import {
   Trash2,
 } from 'lucide-react';
 import { formatCountdownVi, formatVietnamTimeShort } from '@shared/domain/quotaTime';
+import { AccountCard } from '../components/AccountCard';
 import { AccountFormModal } from '../components/AccountFormModal';
+import { ConnectGoogleModal } from '../components/ConnectGoogleModal';
 import { ManualQuotaModal } from '../components/ManualQuotaModal';
-import { QuotaBar } from '../components/QuotaBar';
-import { apiFetch } from '../lib/apiClient';
+import {
+  CONNECTION_STATUS_LABELS,
+  getConnectionToneClass,
+  PLAN_LABELS,
+  PLAN_SOURCE_LABELS,
+} from '../lib/accountLabels';
+import { ApiError, apiFetch } from '../lib/apiClient';
 import { useCockpit } from '../context/CockpitContext';
 
-const PLAN_LABELS: Record<string, string> = {
-  ultra: 'Ultra',
-  pro: 'Pro',
-  paid: 'Trả phí',
-  free: 'Free',
-  unknown: 'Chưa rõ',
-};
-
-const PLAN_SOURCE_LABELS: Record<string, string> = {
-  user_declared: 'Tự khai báo',
-  inferred: 'Từ CLI',
-  provider_verified: 'Xác minh',
-  unknown: 'Chưa rõ nguồn',
-};
-
-const STATUS_LABELS: Record<string, string> = {
-  connected: 'Đã kết nối',
-  stale: 'Dữ liệu cũ',
-  needs_reauth: 'Cần xác thực lại',
-  error: 'Lỗi đồng bộ',
-  offline: 'Ngoại tuyến',
-  disconnected: 'Đã ngắt kết nối',
-  manual_only: 'Thủ công',
-  pending: 'Chờ đồng bộ',
-};
-
 export function AccountsPage() {
-  const { accounts, settings, refreshData } = useCockpit();
+  const { overview, accounts, settings, refreshData } = useCockpit();
   const timezone = settings?.timezone ?? 'Asia/Ho_Chi_Minh';
+  const companionOnline = overview?.companionOnline ?? false;
 
   const [search, setSearch] = useState('');
   const [planFilter, setPlanFilter] = useState('all');
@@ -55,6 +38,8 @@ export function AccountsPage() {
   const [sortBy, setSortBy] = useState<'order' | 'lowest_quota' | 'name'>('order');
   const [editingAccount, setEditingAccount] = useState<AiAccount | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
+  const [connectOpen, setConnectOpen] = useState(false);
+  const [reconnectTarget, setReconnectTarget] = useState<AiAccount | null>(null);
   const [manualTarget, setManualTarget] = useState<AiAccount | null>(null);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
   const [showDeleted, setShowDeleted] = useState(false);
@@ -137,6 +122,23 @@ export function AccountsPage() {
   }
 
   async function handleRequestRefresh(acc: AiAccount) {
+    if (companionOnline) {
+      try {
+        await apiFetch('/api/v1/devices/commands', {
+          method: 'POST',
+          json: { commandType: 'refresh_now', targetAccountId: acc.id },
+        });
+        setActionMessage(`Đã gửi lệnh làm mới ngay cho ${acc.displayName} tới Windows Companion.`);
+        return;
+      } catch (err) {
+        if (!(err instanceof ApiError && err.status === 409)) {
+          setActionMessage(
+            err instanceof ApiError ? err.message : `Không thể gửi lệnh làm mới cho ${acc.displayName}.`,
+          );
+          return;
+        }
+      }
+    }
     await apiFetch(`/api/v1/accounts/${encodeURIComponent(acc.id)}/request-refresh`, {
       method: 'POST',
       json: {},
@@ -193,12 +195,12 @@ export function AccountsPage() {
             type="button"
             className="ac-btn-primary"
             onClick={() => {
-              setEditingAccount(null);
-              setModalOpen(true);
+              setReconnectTarget(null);
+              setConnectOpen(true);
             }}
           >
             <Plus size={16} />
-            <span>Thêm tài khoản</span>
+            <span>Thêm tài khoản Google</span>
           </button>
         </div>
       </div>
@@ -237,9 +239,11 @@ export function AccountsPage() {
           className="ac-input"
         >
           <option value="all">Tất cả trạng thái</option>
-          <option value="connected">Đã kết nối</option>
+          <option value="connected">Đang kết nối</option>
+          <option value="switched_away">Đã chuyển tài khoản CLI</option>
+          <option value="unlinked_cli">Chưa liên kết CLI</option>
           <option value="stale">Dữ liệu cũ</option>
-          <option value="needs_reauth">Cần xác thực lại</option>
+          <option value="needs_reauth">Cần kết nối lại</option>
           <option value="manual_only">Thủ công</option>
           <option value="pending">Chờ đồng bộ</option>
         </select>
@@ -332,17 +336,11 @@ export function AccountsPage() {
 
                     <td className="px-3 py-3 whitespace-nowrap text-xs">
                       <div
-                        className={
-                          acc.connectionStatus === 'needs_reauth' || acc.connectionStatus === 'error'
-                            ? 'font-semibold text-[var(--danger)]'
-                            : acc.isStale
-                              ? 'font-medium text-[var(--warning)]'
-                              : 'text-[var(--text-secondary)]'
-                        }
+                        className={getConnectionToneClass(acc.connectionStatus, acc.isStale)}
                       >
-                        {STATUS_LABELS[acc.connectionStatus] ?? acc.connectionStatus}
+                        {CONNECTION_STATUS_LABELS[acc.connectionStatus] ?? acc.connectionStatus}
                       </div>
-                      {acc.isStale ? (
+                      {acc.isStale && acc.connectionStatus !== 'stale' ? (
                         <div className="text-[11px] text-[var(--warning)]">Dữ liệu đệm</div>
                       ) : null}
                     </td>
@@ -426,6 +424,17 @@ export function AccountsPage() {
                         <button
                           type="button"
                           onClick={() => {
+                            setReconnectTarget(acc);
+                            setConnectOpen(true);
+                          }}
+                          aria-label={`Kết nối lại ${acc.displayName}`}
+                          className="rounded-lg p-1.5 text-[var(--primary)] hover:bg-[var(--primary-soft)]"
+                        >
+                          <Link2 size={15} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
                             setEditingAccount(acc);
                             setModalOpen(true);
                           }}
@@ -457,56 +466,21 @@ export function AccountsPage() {
             </table>
           </div>
 
-          {/* Mobile compact list */}
+          {/* Mobile cards */}
           <div className="space-y-3 lg:hidden">
             {filtered.map((acc) => (
-              <div key={acc.id} className="ac-panel space-y-3 p-3.5">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <Link
-                      to={`/accounts/${encodeURIComponent(acc.id)}`}
-                      className="flex items-center gap-2 font-semibold text-[var(--text)] no-underline"
-                    >
-                      <span
-                        className="h-3 w-3 shrink-0 rounded-full"
-                        style={{ backgroundColor: acc.color }}
-                      />
-                      <span className="truncate">{acc.displayName}</span>
-                    </Link>
-                    <div className="mt-0.5 text-xs text-[var(--muted)]">
-                      {PLAN_LABELS[acc.planTier]} · {STATUS_LABELS[acc.connectionStatus]}
-                      {acc.isStale ? ' · Dữ liệu cũ' : ''}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditingAccount(acc);
-                        setModalOpen(true);
-                      }}
-                      aria-label={`Sửa ${acc.displayName}`}
-                      className="touch-target inline-flex items-center justify-center rounded-lg text-[var(--muted)]"
-                    >
-                      <Edit3 size={16} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleDelete(acc)}
-                      aria-label={`Xóa ${acc.displayName}`}
-                      className="touch-target inline-flex items-center justify-center rounded-lg text-[var(--danger)]"
-                    >
-                      <Trash2 size={16} />
-                    </button>
-                  </div>
-                </div>
-
-                <div className="space-y-2">
-                  {acc.quotaGroups.map((g) => (
-                    <QuotaBar key={g.id} group={g} timezone={timezone} compact />
-                  ))}
-                </div>
-              </div>
+              <AccountCard
+                key={acc.id}
+                account={acc}
+                timezone={timezone}
+                compact
+                onRefresh={handleRequestRefresh}
+                onReconnect={(target) => {
+                  setReconnectTarget(target);
+                  setConnectOpen(true);
+                }}
+                onDelete={handleDelete}
+              />
             ))}
           </div>
         </>
@@ -547,6 +521,22 @@ export function AccountsPage() {
           )}
         </section>
       ) : null}
+
+      <ConnectGoogleModal
+        open={connectOpen}
+        onClose={() => {
+          setConnectOpen(false);
+          setReconnectTarget(null);
+        }}
+        onCompleted={refreshData}
+        companionOnline={companionOnline}
+        targetAccount={reconnectTarget}
+        timezone={timezone}
+        onOpenManualCreate={() => {
+          setEditingAccount(null);
+          setModalOpen(true);
+        }}
+      />
 
       <AccountFormModal
         open={modalOpen}

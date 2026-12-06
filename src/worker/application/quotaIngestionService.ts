@@ -234,29 +234,40 @@ export async function ingestAccountSyncBatch(
 
     const existingPlanSource = existing ? String(existing['plan_source']) : 'unknown';
     const existingPlanTier = existing ? (String(existing['plan_tier']) as PlanTier) : 'unknown';
+    const reportPlanSource = report.planSource ?? 'inferred';
     const nextPlanTier =
-      existingPlanSource === 'user_declared'
-        ? existingPlanTier
-        : inferredPlanTier !== 'unknown'
-          ? inferredPlanTier
-          : existingPlanTier;
+      reportPlanSource === 'provider_verified' && inferredPlanTier !== 'unknown'
+        ? inferredPlanTier
+        : existingPlanSource === 'user_declared'
+          ? existingPlanTier
+          : inferredPlanTier !== 'unknown'
+            ? inferredPlanTier
+            : existingPlanTier;
     const nextPlanSource =
-      existingPlanSource === 'user_declared'
-        ? 'user_declared'
-        : inferredPlanTier !== 'unknown'
-          ? 'inferred'
-          : existingPlanSource;
+      reportPlanSource === 'provider_verified' && inferredPlanTier !== 'unknown'
+        ? 'provider_verified'
+        : existingPlanSource === 'user_declared'
+          ? 'user_declared'
+          : inferredPlanTier !== 'unknown'
+            ? reportPlanSource === 'unknown'
+              ? 'inferred'
+              : reportPlanSource
+            : existingPlanSource;
 
     const safeErrMsg = report.errorMessage ? redactSensitiveText(report.errorMessage, !shareEmail).slice(0, 500) : null;
     const hasLiveQuota = normalizedGroups.some(
       (g) => g.dataSource === 'live_cli' || g.dataSource === 'gcp_api',
     );
     const nextLiveAt =
-      report.connectionStatus === 'connected' && hasLiveQuota
+      (report.connectionStatus === 'connected' || report.connectionStatus === 'unlinked_cli') && hasLiveQuota
         ? params.syncedAt
         : existing?.['last_live_data_at']
           ? String(existing['last_live_data_at'])
           : null;
+    const nextSyncedAt =
+      hasLiveQuota || !existing?.['last_synced_at']
+        ? params.syncedAt
+        : String(existing['last_synced_at']);
 
     if (!existing) {
       await env.DB.prepare(
@@ -277,7 +288,7 @@ export async function ingestAccountSyncBatch(
           nextPlanSource,
           report.connectionStatus,
           report.lastAuthenticatedAt ?? null,
-          params.syncedAt,
+          nextSyncedAt,
           nextLiveAt,
           report.errorCode ?? null,
           safeErrMsg,
@@ -331,7 +342,7 @@ export async function ingestAccountSyncBatch(
             report.connectionStatus,
             nextDisconnectedAt,
             report.lastAuthenticatedAt ?? null,
-            params.syncedAt,
+            nextSyncedAt,
             nextLiveAt,
             report.errorCode ?? null,
             safeErrMsg,

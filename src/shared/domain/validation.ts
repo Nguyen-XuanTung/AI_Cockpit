@@ -12,6 +12,8 @@ export const DataSourceSchema = z.enum(['live_cli', 'cached', 'manual', 'gcp_api
 export const ConnectionStatusSchema = z.enum([
   'connected',
   'stale',
+  'switched_away',
+  'unlinked_cli',
   'needs_reauth',
   'error',
   'offline',
@@ -57,6 +59,7 @@ export const AccountCreateSchema = z.object({
   email: z.string().trim().email().max(180).nullable().optional(),
   shareEmailToCloud: z.boolean().optional(),
   displayName: z.string().trim().min(1).max(80),
+  avatarUrl: z.string().trim().url().max(400).nullable().optional(),
   avatarIcon: z.string().trim().min(1).max(40).optional(),
   color: HexColorSchema.optional(),
   planTier: PlanTierSchema.optional(),
@@ -146,6 +149,7 @@ export const SyncAccountReportSchema = z.object({
   email: z.string().trim().email().max(180).nullable().optional(),
   shareEmailToCloud: z.boolean().default(false),
   inferredPlanTier: PlanTierSchema.default('unknown'),
+  planSource: PlanSourceSchema.optional(),
   connectionStatus: ConnectionStatusSchema,
   lastAuthenticatedAt: z.string().datetime().nullable().optional(),
   errorCode: z.string().trim().max(80).nullable().optional(),
@@ -173,7 +177,7 @@ export const DevicePairConsumeSchema = z.object({
     ),
   deviceName: z.string().trim().min(1).max(80),
   platform: z.enum(['windows', 'macos', 'linux', 'other']).default('windows'),
-  agentVersion: z.string().trim().min(1).max(40).default('1.0.2'),
+  agentVersion: z.string().trim().min(1).max(40).default('1.1.0'),
   agyCliVersion: z.string().trim().max(40).nullable().optional(),
   publicKeyJwk: EcP256PublicKeyJwkSchema,
 });
@@ -190,6 +194,21 @@ export const DeviceUpdateSchema = z.object({
   deviceName: z.string().trim().min(1).max(80).optional(),
   status: z.enum(['active', 'paused']).optional(),
   pollIntervalSeconds: z.number().int().min(300).max(3600).optional(),
+});
+
+export const CompanionCommandCreateSchema = z.object({
+  commandType: z.enum(['connect_google_account', 'reauth_account', 'refresh_now']),
+  targetAccountId: z.string().trim().min(1).max(80).optional(),
+});
+
+export const CompanionCommandStatusUpdateSchema = z.object({
+  commandId: z.string().trim().min(1).max(80),
+  status: z.enum(['running', 'completed', 'failed']),
+  statusMessage: z.string().trim().max(400).default(''),
+  resultEmail: z.string().trim().email().max(180).nullable().optional(),
+  resultPlanTier: PlanTierSchema.nullable().optional(),
+  resultIdentityKey: OpaqueExternalIdentitySchema.nullable().optional(),
+  errorCode: z.string().trim().max(80).nullable().optional(),
 });
 
 export function escapeCsvFormula(value: string | number | boolean | null | undefined): string {

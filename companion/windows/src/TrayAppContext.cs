@@ -15,7 +15,9 @@ namespace AICockpitCompanion
         private readonly ToolStripMenuItem _statusItem;
         private readonly ToolStripMenuItem _pauseItem;
         private readonly System.Threading.Timer _timer;
+        private readonly System.Threading.Timer _commandTimer;
         private readonly object _syncLock = new object();
+        private readonly object _commandLock = new object();
         private readonly object _configLock = new object();
         private readonly bool _allowLocalHttp;
         private readonly bool _experimentalFileProfiles;
@@ -71,13 +73,14 @@ namespace AICockpitCompanion
             _tray = new NotifyIcon
             {
                 Icon = SystemIcons.Application,
-                Text = "AI Cockpit Companion v1.0.2",
+                Text = "AI Cockpit Companion v1.1.0",
                 ContextMenuStrip = menu,
                 Visible = true
             };
             _tray.DoubleClick += (s, e) => ShowManager();
 
             _timer = new System.Threading.Timer(_ => TriggerSyncNow(false), null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(Math.Max(300, Config.PollIntervalSeconds)));
+            _commandTimer = new System.Threading.Timer(_ => PollAndExecuteCommand(), null, TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(5));
 
             if (!startMinimized)
             {
@@ -185,27 +188,57 @@ namespace AICockpitCompanion
                 bool enableCredits;
                 bool disableCredits;
                 bool experimentalProfiles;
-                List<LocalAccountProfile> snapshotAccounts;
+                List<LocalAccountProfile> extraFileProfiles;
                 lock (_configLock)
                 {
                     agyPath = AgyRunner.FindAgyExecutable(Config.AgyPathOverride);
                     enableCredits = Config.EnableCreditsQuery;
                     disableCredits = Config.DisableCreditsQuery;
                     experimentalProfiles = _experimentalFileProfiles;
-                    snapshotAccounts = new List<LocalAccountProfile>();
-                    foreach (var acc in Config.Accounts)
+                    extraFileProfiles = new List<LocalAccountProfile>();
+                    if (experimentalProfiles)
                     {
-                        if (acc.DeletedOnCloud) continue;
-                        if (!acc.UseOsKeyring && !experimentalProfiles) continue;
-                        snapshotAccounts.Add(acc);
+                        foreach (var acc in Config.Accounts)
+                        {
+                            if (acc.DeletedOnCloud || acc.UseOsKeyring) continue;
+                            extraFileProfiles.Add(acc);
+                        }
                     }
                 }
 
                 string agyVer = AgyRunner.GetVersion(agyPath);
                 var reports = new List<SyncAccountReportDto>();
                 bool trippedCredits = false;
+                bool disconnectUnlinked = false;
+                string nowIso = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
 
-                foreach (var acc in snapshotAccounts)
+                var acpProbe = AgyRunner.ProbeOfficialAcpSession(agyPath, 15000);
+                var osUsage = AgyRunner.QueryOsKeyringUsageAndCredits(agyPath, enableCredits, disableCredits, _shutdownCts.Token);
+                if (osUsage.CreditsCircuitBreakerTripped)
+                {
+                    trippedCredits = true;
+                    SecurityHelper.Log("WARN", "Credits circuit breaker tripped; disabling /credits query.");
+                }
+
+                List<SyncAccountReportDto> osReports;
+                lock (_configLock)
+                {
+                    AgyRunner.ReconcileOsKeyringSync(Config, acpProbe, osUsage, nowIso, out osReports, out disconnectUnlinked);
+                    foreach (var rep in osReports)
+                    {
+                        if (rep.quotas != null && rep.quotas.Count > 0)
+                        {
+                            var localMatch = Config.Accounts.Find(a => a.ExternalIdentityKey == rep.externalIdentityKey);
+                            if (localMatch != null)
+                            {
+                                localMatch.LastSummaryText = BuildSummaryText(rep.quotas);
+                            }
+                        }
+                        reports.Add(rep);
+                    }
+                }
+
+                foreach (var acc in extraFileProfiles)
                 {
                     if (_shutdownCts.IsCancellationRequested) break;
 
@@ -224,7 +257,7 @@ namespace AICockpitCompanion
                         if (acc.DeletedOnCloud) continue;
                         acc.LastStatus = outcome.ConnectionStatus;
                         acc.LastError = outcome.ErrorMessage ?? string.Empty;
-                        acc.LastSyncAtUtc = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+                        acc.LastSyncAtUtc = nowIso;
                         acc.LastSummaryText = summaryText;
 
                         if (outcome.ObservedIdentity != null)
@@ -256,6 +289,7 @@ namespace AICockpitCompanion
                             email = acc.ShareEmailToCloud && !string.IsNullOrEmpty(boundEmail) ? boundEmail : null,
                             shareEmailToCloud = acc.ShareEmailToCloud,
                             inferredPlanTier = acc.PlanTier != "unknown" ? acc.PlanTier : outcome.InferredPlanTier,
+                            planSource = acc.PlanTier != "unknown" ? acc.PlanSource : "inferred",
                             connectionStatus = outcome.ConnectionStatus,
                             errorCode = outcome.ErrorCode,
                             errorMessage = outcome.ErrorMessage,
@@ -274,6 +308,10 @@ namespace AICockpitCompanion
 
                 if (!string.IsNullOrEmpty(syncCfgCopy.DeviceId))
                 {
+                    if (disconnectUnlinked)
+                    {
+                        SyncClient.DisconnectAccounts(syncCfgCopy, new List<string> { "acp:unlinked-cli-session" });
+                    }
                     SyncIngestResponseDto responseDto;
                     string err;
                     bool ok = SyncClient.IngestBatch(syncCfgCopy, agyVer, reports, out responseDto, out err);
@@ -395,11 +433,136 @@ namespace AICockpitCompanion
             return sb.ToString();
         }
 
+        private void PollAndExecuteCommand()
+        {
+            if (!Monitor.TryEnter(_commandLock)) return;
+            try
+            {
+                CompanionConfig cfg;
+                string agyPath;
+                lock (_configLock)
+                {
+                    if (Config.Paused || string.IsNullOrEmpty(Config.DeviceId) || _shutdownCts.IsCancellationRequested) return;
+                    cfg = Config;
+                    agyPath = AgyRunner.FindAgyExecutable(Config.AgyPathOverride);
+                }
+
+                PendingCompanionCommandDto cmd;
+                if (!SyncClient.PollPendingCommand(cfg, out cmd) || cmd == null || string.IsNullOrEmpty(cmd.id))
+                {
+                    return;
+                }
+
+                if (cmd.commandType == "refresh_now")
+                {
+                    SyncClient.UpdateCommandStatus(cfg, cmd.id, "running", "Đang đồng bộ hạn mức trực tiếp từ Antigravity CLI...", null, null, null, null);
+                    TriggerSyncNow(true);
+                    string activeEmail = string.Empty;
+                    string activeTier = string.Empty;
+                    string activeKey = string.Empty;
+                    lock (_configLock)
+                    {
+                        var connected = Config.Accounts.Find(a => !a.DeletedOnCloud && a.LastStatus == "connected");
+                        if (connected != null)
+                        {
+                            activeEmail = ConfigStore.GetDecryptedBoundEmail(connected);
+                            activeTier = connected.PlanTier;
+                            activeKey = connected.ExternalIdentityKey;
+                        }
+                    }
+                    SyncClient.UpdateCommandStatus(cfg, cmd.id, "completed", "Đã làm mới hạn mức thành công.", activeEmail, activeTier, activeKey, null);
+                    return;
+                }
+
+                if (cmd.commandType == "connect_google_account" || cmd.commandType == "reauth_account")
+                {
+                    if (string.IsNullOrEmpty(agyPath))
+                    {
+                        SyncClient.UpdateCommandStatus(cfg, cmd.id, "failed", "Không tìm thấy agy.exe trên máy Windows. Vui lòng cài Google Antigravity CLI chính thức.", null, null, null, "AGY_CLI_NOT_FOUND");
+                        return;
+                    }
+
+                    string expectedEmail = (cmd.targetEmail ?? string.Empty).Trim().ToLowerInvariant();
+                    if (string.IsNullOrEmpty(expectedEmail) && !string.IsNullOrEmpty(cmd.targetIdentityKey))
+                    {
+                        lock (_configLock)
+                        {
+                            var localTarget = Config.Accounts.Find(a => a.ExternalIdentityKey == cmd.targetIdentityKey);
+                            if (localTarget != null) expectedEmail = ConfigStore.GetDecryptedBoundEmail(localTarget);
+                        }
+                    }
+
+                    var initialProbe = AgyRunner.ProbeOfficialAcpSession(agyPath, 10000);
+                    bool shouldClearBeforeLogin = initialProbe != null && initialProbe.IsAuthenticated;
+
+                    SyncClient.UpdateCommandStatus(cfg, cmd.id, "running", "Đang mở trình duyệt chính thức để bạn chọn tài khoản Google...", null, null, null, null);
+                    var loginRes = AgyRunner.RunOfficialAcpBrowserLogin(agyPath, shouldClearBeforeLogin, 180);
+                    if (!loginRes.IsAuthenticated)
+                    {
+                        TriggerSyncNow(true);
+                        SyncClient.UpdateCommandStatus(cfg, cmd.id, "failed", string.IsNullOrEmpty(loginRes.ErrorMessage) ? "Đăng nhập Google chưa hoàn tất hoặc đã bị hủy." : loginRes.ErrorMessage, null, null, null, string.IsNullOrEmpty(loginRes.ErrorCode) ? "AUTH_CANCELED" : loginRes.ErrorCode);
+                        return;
+                    }
+
+                    SyncClient.UpdateCommandStatus(cfg, cmd.id, "running", "Đã xác thực Google. Đang kiểm tra gói thuê bao và hạn mức Antigravity...", loginRes.Email, loginRes.PlanTier, null, null);
+                    TriggerSyncNow(true);
+
+                    string syncedKey = !string.IsNullOrEmpty(loginRes.Email)
+                        ? ConfigStore.ComputeDeterministicIdentityKey(cfg, loginRes.Email)
+                        : null;
+
+                    if (cmd.commandType == "reauth_account" &&
+                        !string.IsNullOrEmpty(expectedEmail) &&
+                        !string.IsNullOrEmpty(loginRes.Email) &&
+                        !string.Equals(expectedEmail, loginRes.Email, StringComparison.OrdinalIgnoreCase))
+                    {
+                        SyncClient.UpdateCommandStatus(
+                            cfg,
+                            cmd.id,
+                            "failed",
+                            "Bạn vừa chọn tài khoản " + loginRes.Email + " khác với " + expectedEmail + ". Lịch sử của " + expectedEmail + " vẫn được bảo vệ nguyên vẹn.",
+                            loginRes.Email,
+                            loginRes.PlanTier,
+                            syncedKey,
+                            "IDENTITY_MISMATCH"
+                        );
+                        return;
+                    }
+
+                    if (string.IsNullOrEmpty(loginRes.Email))
+                    {
+                        SyncClient.UpdateCommandStatus(cfg, cmd.id, "failed", "CLI không trả về địa chỉ email nên hệ thống chỉ hiển thị dưới dạng phiên chưa liên kết.", null, loginRes.PlanTier, "acp:unlinked-cli-session", "IDENTITY_UNKNOWN");
+                        return;
+                    }
+
+                    SyncClient.UpdateCommandStatus(
+                        cfg,
+                        cmd.id,
+                        "completed",
+                        "Đã kết nối " + loginRes.Email + " và cập nhật hạn mức thành công.",
+                        loginRes.Email,
+                        loginRes.PlanTier,
+                        syncedKey,
+                        null
+                    );
+                }
+            }
+            catch (Exception ex)
+            {
+                SecurityHelper.Log("ERROR", "Command poll exception: " + ex.Message);
+            }
+            finally
+            {
+                Monitor.Exit(_commandLock);
+            }
+        }
+
         private void ExitApp()
         {
             _shutdownCts.Cancel();
             _tray.Visible = false;
             _timer.Dispose();
+            if (_commandTimer != null) _commandTimer.Dispose();
             SecurityHelper.CleanupOrphanRuntimeDirectories();
             Application.Exit();
         }

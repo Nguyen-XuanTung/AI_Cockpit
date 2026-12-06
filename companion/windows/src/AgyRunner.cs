@@ -58,6 +58,30 @@ namespace AICockpitCompanion
         }
     }
 
+    internal sealed class AcpProbeResult
+    {
+        public bool Success { get; set; }
+        public bool IsAuthenticated { get; set; }
+        public string Email { get; set; }
+        public string PlanTier { get; set; }
+        public string PlanSource { get; set; }
+        public string TierDisplayName { get; set; }
+        public string ErrorCode { get; set; }
+        public string ErrorMessage { get; set; }
+        public AccountIdentityInfo Identity { get; set; }
+
+        public AcpProbeResult()
+        {
+            Email = string.Empty;
+            PlanTier = "unknown";
+            PlanSource = "unknown";
+            TierDisplayName = string.Empty;
+            ErrorCode = string.Empty;
+            ErrorMessage = string.Empty;
+            Identity = new AccountIdentityInfo();
+        }
+    }
+
     internal sealed class AgyQueryOutcome
     {
         public bool Success { get; set; }
@@ -385,6 +409,542 @@ namespace AICockpitCompanion
                 outcome.ErrorCode = "AGY_PARSE_ERROR";
                 outcome.ErrorMessage = SecurityHelper.RedactSensitiveText(ex.Message, true);
                 return outcome;
+            }
+        }
+
+        public static string NormalizeAcpTierId(string tierId, string tierName)
+        {
+            string combined = ((tierId ?? string.Empty) + " " + (tierName ?? string.Empty)).Trim().ToLowerInvariant();
+            if (string.IsNullOrEmpty(combined)) return "unknown";
+            if (combined.Contains("ultra")) return "ultra";
+            if (combined.Contains("pro")) return "pro";
+            if (combined.Contains("free") || combined.Contains("plus") || combined.Contains("standard")) return "free";
+            return "unknown";
+        }
+
+        public static AcpProbeResult ParseAcpSessionAndLog(string sessionNewJsonLine, string logContent)
+        {
+            var res = new AcpProbeResult();
+
+            if (!string.IsNullOrWhiteSpace(sessionNewJsonLine))
+            {
+                try
+                {
+                    var root = Json.DeserializeObject(sessionNewJsonLine) as Dictionary<string, object>;
+                    if (root != null)
+                    {
+                        if (root.ContainsKey("error") && root["error"] is Dictionary<string, object>)
+                        {
+                            var errObj = root["error"] as Dictionary<string, object>;
+                            string errMsg = GetString(errObj, "message");
+                            string lower = errMsg.ToLowerInvariant();
+                            if (lower.Contains("authentication required") || lower.Contains("not logged into") || lower.Contains("please sign in"))
+                            {
+                                res.IsAuthenticated = false;
+                                res.ErrorCode = "AUTH_REQUIRED";
+                                res.ErrorMessage = "Antigravity CLI chưa đăng nhập tài khoản Google.";
+                            }
+                            else
+                            {
+                                res.ErrorCode = "ACP_ERROR";
+                                res.ErrorMessage = SecurityHelper.RedactSensitiveText(errMsg, true);
+                            }
+                        }
+                        else if (root.ContainsKey("result") && root["result"] is Dictionary<string, object>)
+                        {
+                            var resObj = root["result"] as Dictionary<string, object>;
+                            res.Success = true;
+                            res.IsAuthenticated = true;
+
+                            var meta = resObj.ContainsKey("_meta") ? resObj["_meta"] as Dictionary<string, object> : null;
+                            var agyMeta = meta != null && meta.ContainsKey("antigravity") ? meta["antigravity"] as Dictionary<string, object> : null;
+                            var tierObj = agyMeta != null && agyMeta.ContainsKey("tier") ? agyMeta["tier"] as Dictionary<string, object> : null;
+                            if (tierObj != null)
+                            {
+                                string tid = GetString(tierObj, "id");
+                                string tname = GetString(tierObj, "name");
+                                string normalizedTier = NormalizeAcpTierId(tid, tname);
+                                if (normalizedTier != "unknown")
+                                {
+                                    res.PlanTier = normalizedTier;
+                                    res.PlanSource = "provider_verified";
+                                    res.TierDisplayName = tname;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            if (!string.IsNullOrEmpty(logContent))
+            {
+                var oauthMatch = Regex.Match(logContent, @"OAuth:\s+authenticated successfully as\s+([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})", RegexOptions.IgnoreCase);
+                string email = oauthMatch.Success ? oauthMatch.Groups[1].Value.Trim().ToLowerInvariant() : string.Empty;
+                if (string.IsNullOrEmpty(email))
+                {
+                    var fallbackMatch = Regex.Match(logContent, @"email=([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})", RegexOptions.IgnoreCase);
+                    if (fallbackMatch.Success) email = fallbackMatch.Groups[1].Value.Trim().ToLowerInvariant();
+                }
+
+                if (!string.IsNullOrEmpty(email))
+                {
+                    res.Email = email;
+                    res.Identity = new AccountIdentityInfo
+                    {
+                        Email = email,
+                        Source = "acp_oauth_session",
+                        VerificationLevel = IdentityVerificationLevel.CliProvided
+                    };
+                }
+
+                if (string.IsNullOrEmpty(res.ErrorCode) &&
+                    !res.IsAuthenticated &&
+                    (logContent.IndexOf("You are not logged into Antigravity", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     logContent.IndexOf("error getting token source", StringComparison.OrdinalIgnoreCase) >= 0))
+                {
+                    res.IsAuthenticated = false;
+                    res.ErrorCode = "AUTH_REQUIRED";
+                    res.ErrorMessage = "Antigravity CLI chưa đăng nhập tài khoản Google.";
+                }
+            }
+
+            return res;
+        }
+
+        private static string ReadJsonRpcLineWithId(Process proc, string targetId, int timeoutMs)
+        {
+            var deadline = DateTime.UtcNow.AddMilliseconds(Math.Max(500, timeoutMs));
+            string pattern = "\"id\"\\s*:\\s*" + targetId + "(?:[,\\s}])";
+            while (DateTime.UtcNow < deadline)
+            {
+                int remaining = (int)Math.Max(100, (deadline - DateTime.UtcNow).TotalMilliseconds);
+                var task = proc.StandardOutput.ReadLineAsync();
+                if (!task.Wait(remaining))
+                {
+                    return null;
+                }
+                string line = task.Result;
+                if (line == null) return null;
+                if (Regex.IsMatch(line, pattern))
+                {
+                    return line;
+                }
+            }
+            return null;
+        }
+
+        public static AcpProbeResult ProbeOfficialAcpSession(string agyPath, int timeoutMs = 15000)
+        {
+            var fallback = new AcpProbeResult();
+            if (string.IsNullOrEmpty(agyPath) || !File.Exists(agyPath))
+            {
+                fallback.ErrorCode = "AGY_CLI_NOT_FOUND";
+                fallback.ErrorMessage = "Không tìm thấy Google Antigravity CLI (agy.exe) trên máy.";
+                return fallback;
+            }
+
+            string tempDir = Path.Combine(SecurityHelper.RuntimeRootDir, "ac-acp-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                SecurityHelper.EnsureSecureDirectoryStrict(SecurityHelper.RuntimeRootDir, false);
+                SecurityHelper.EnsureSecureDirectoryStrict(tempDir, true);
+                File.WriteAllText(Path.Combine(tempDir, ".pid"), Process.GetCurrentProcess().Id.ToString(), Encoding.UTF8);
+                string logPath = Path.Combine(tempDir, "acp.log");
+
+                var psi = new ProcessStartInfo
+                {
+                    FileName = agyPath,
+                    Arguments = "acp --disable-telemetry --log-file \"" + logPath + "\"",
+                    WorkingDirectory = tempDir,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8
+                };
+                psi.EnvironmentVariables["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true";
+
+                string sessionLine = null;
+                using (var proc = Process.Start(psi))
+                {
+                    if (proc == null)
+                    {
+                        fallback.ErrorCode = "ACP_START_FAILED";
+                        fallback.ErrorMessage = "Không khởi động được agy acp.";
+                        return fallback;
+                    }
+                    try
+                    {
+                        proc.StandardInput.WriteLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientInfo\":{\"name\":\"ai-cockpit\",\"version\":\"1.1.0\"}}}");
+                        proc.StandardInput.Flush();
+                        string initLine = ReadJsonRpcLineWithId(proc, "1", 5000);
+                        if (initLine != null)
+                        {
+                            string cwdJson = Json.Serialize(tempDir);
+                            proc.StandardInput.WriteLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":" + cwdJson + ",\"mcpServers\":[]}}");
+                            proc.StandardInput.Flush();
+                            sessionLine = ReadJsonRpcLineWithId(proc, "2", timeoutMs);
+                        }
+                    }
+                    finally
+                    {
+                        KillProcessTreeSafe(proc);
+                    }
+                }
+
+                string logContent = File.Exists(logPath) ? File.ReadAllText(logPath, Encoding.UTF8) : string.Empty;
+                var parsed = ParseAcpSessionAndLog(sessionLine, logContent);
+                if (sessionLine == null && string.IsNullOrEmpty(parsed.ErrorCode))
+                {
+                    parsed.ErrorCode = "ACP_TIMEOUT";
+                    parsed.ErrorMessage = "Không nhận được phản hồi kịp thời từ agy acp.";
+                }
+                return parsed;
+            }
+            catch (Exception ex)
+            {
+                fallback.ErrorCode = "ACP_ERROR";
+                fallback.ErrorMessage = SecurityHelper.RedactSensitiveText(ex.Message, true);
+                return fallback;
+            }
+            finally
+            {
+                SecurityHelper.BestEffortDeleteDirectory(tempDir);
+            }
+        }
+
+        public static AcpProbeResult RunOfficialAcpBrowserLogin(string agyPath, bool clearActiveSessionFirst, int timeoutSeconds = 180)
+        {
+            var fallback = new AcpProbeResult();
+            if (string.IsNullOrEmpty(agyPath) || !File.Exists(agyPath))
+            {
+                fallback.ErrorCode = "AGY_CLI_NOT_FOUND";
+                fallback.ErrorMessage = "Không tìm thấy Google Antigravity CLI (agy.exe) trên máy.";
+                return fallback;
+            }
+
+            string tempDir = Path.Combine(SecurityHelper.RuntimeRootDir, "ac-acp-auth-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                SecurityHelper.EnsureSecureDirectoryStrict(SecurityHelper.RuntimeRootDir, false);
+                SecurityHelper.EnsureSecureDirectoryStrict(tempDir, true);
+                File.WriteAllText(Path.Combine(tempDir, ".pid"), Process.GetCurrentProcess().Id.ToString(), Encoding.UTF8);
+                string logPath = Path.Combine(tempDir, "acp-auth.log");
+
+                var psi = new ProcessStartInfo
+                {
+                    FileName = agyPath,
+                    Arguments = "acp --disable-telemetry --log-file \"" + logPath + "\"",
+                    WorkingDirectory = tempDir,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8
+                };
+                psi.EnvironmentVariables["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true";
+
+                string authOrSessionLine = null;
+                using (var proc = Process.Start(psi))
+                {
+                    if (proc == null)
+                    {
+                        fallback.ErrorCode = "ACP_START_FAILED";
+                        fallback.ErrorMessage = "Không khởi động được luồng đăng nhập Google chính thức.";
+                        return fallback;
+                    }
+                    try
+                    {
+                        proc.StandardInput.WriteLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientInfo\":{\"name\":\"ai-cockpit\",\"version\":\"1.1.0\"}}}");
+                        proc.StandardInput.Flush();
+                        string initLine = ReadJsonRpcLineWithId(proc, "1", 6000);
+                        if (initLine == null)
+                        {
+                            fallback.ErrorCode = "ACP_TIMEOUT";
+                            fallback.ErrorMessage = "Antigravity CLI không phản hồi khởi tạo ACP.";
+                            return fallback;
+                        }
+
+                        if (clearActiveSessionFirst)
+                        {
+                            proc.StandardInput.WriteLine("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"logout\",\"params\":{}}");
+                            proc.StandardInput.Flush();
+                            string logoutLine = ReadJsonRpcLineWithId(proc, "10", 5000);
+                            if (logoutLine != null && logoutLine.Contains("-32601"))
+                            {
+                                proc.StandardInput.WriteLine("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"auth/logout\",\"params\":{}}");
+                                proc.StandardInput.Flush();
+                                ReadJsonRpcLineWithId(proc, "11", 5000);
+                            }
+                        }
+
+                        proc.StandardInput.WriteLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"authenticate\",\"params\":{\"methodId\":\"oauth-personal\"}}");
+                        proc.StandardInput.Flush();
+                        string authLine = ReadJsonRpcLineWithId(proc, "2", Math.Max(30, timeoutSeconds) * 1000);
+                        if (authLine == null)
+                        {
+                            fallback.ErrorCode = "AUTH_TIMEOUT";
+                            fallback.ErrorMessage = "Hết thời gian chờ hoàn tất đăng nhập Google trên trình duyệt.";
+                            return fallback;
+                        }
+
+                        string cwdJson = Json.Serialize(tempDir);
+                        proc.StandardInput.WriteLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/new\",\"params\":{\"cwd\":" + cwdJson + ",\"mcpServers\":[]}}");
+                        proc.StandardInput.Flush();
+                        authOrSessionLine = ReadJsonRpcLineWithId(proc, "3", 12000) ?? authLine;
+                    }
+                    finally
+                    {
+                        KillProcessTreeSafe(proc);
+                    }
+                }
+
+                string logContent = File.Exists(logPath) ? File.ReadAllText(logPath, Encoding.UTF8) : string.Empty;
+                return ParseAcpSessionAndLog(authOrSessionLine, logContent);
+            }
+            catch (Exception ex)
+            {
+                fallback.ErrorCode = "AUTH_ERROR";
+                fallback.ErrorMessage = SecurityHelper.RedactSensitiveText(ex.Message, true);
+                return fallback;
+            }
+            finally
+            {
+                SecurityHelper.BestEffortDeleteDirectory(tempDir);
+            }
+        }
+
+        public static AgyQueryOutcome QueryOsKeyringUsageAndCredits(
+            string agyPath,
+            bool enableCreditsQuery,
+            bool disableCreditsQuery,
+            CancellationToken cancelToken)
+        {
+            if (cancelToken.IsCancellationRequested)
+            {
+                return new AgyQueryOutcome { Success = false, ConnectionStatus = "error", ErrorCode = "CANCELED", ErrorMessage = "Đã hủy đồng bộ." };
+            }
+            if (string.IsNullOrEmpty(agyPath) || !File.Exists(agyPath))
+            {
+                return new AgyQueryOutcome
+                {
+                    Success = false,
+                    ConnectionStatus = "error",
+                    ErrorCode = "AGY_CLI_NOT_FOUND",
+                    ErrorMessage = "Không tìm thấy Google Antigravity CLI (agy.exe) trên máy."
+                };
+            }
+
+            string nowIso = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+            var usageRes = RunProcess(agyPath, "usage --json", null, null, false, 20000);
+            if (usageRes.ExitCode != 0)
+            {
+                return ClassifyCliFailure(usageRes.Stderr, usageRes.Stdout, false);
+            }
+            string creditsOut = null;
+            if (enableCreditsQuery && !disableCreditsQuery)
+            {
+                var creditsRes = RunProcess(agyPath, "-p /credits --output-format json --print-timeout 10s", null, null, false, 15000);
+                if (creditsRes.ExitCode == 0) creditsOut = creditsRes.Stdout;
+            }
+            return ParseUsageAndCredits(usageRes.Stdout, creditsOut, nowIso, false);
+        }
+
+        public static void ReconcileOsKeyringSync(
+            CompanionConfig config,
+            AcpProbeResult acpProbe,
+            AgyQueryOutcome usageOutcome,
+            string nowIso,
+            out List<SyncAccountReportDto> reports,
+            out bool shouldDisconnectUnlinkedPlaceholder)
+        {
+            reports = new List<SyncAccountReportDto>();
+            shouldDisconnectUnlinkedPlaceholder = false;
+            if (config == null) return;
+            if (config.Accounts == null) config.Accounts = new List<LocalAccountProfile>();
+
+            string observedEmail = acpProbe != null && !string.IsNullOrEmpty(acpProbe.Email)
+                ? acpProbe.Email.Trim().ToLowerInvariant()
+                : string.Empty;
+            bool authMissing = (acpProbe != null && acpProbe.ErrorCode == "AUTH_REQUIRED") ||
+                (usageOutcome != null && usageOutcome.ErrorCode == "AUTH_REQUIRED");
+
+            if (authMissing || usageOutcome == null || !usageOutcome.Success)
+            {
+                string errCode = authMissing ? "AUTH_REQUIRED" : (usageOutcome != null && !string.IsNullOrEmpty(usageOutcome.ErrorCode) ? usageOutcome.ErrorCode : "AGY_CLI_FAILED");
+                string errMsg = authMissing ? "Phiên Antigravity CLI đã hết hạn hoặc chưa đăng nhập." : (usageOutcome != null ? usageOutcome.ErrorMessage : "Không đọc được hạn mức từ Antigravity CLI.");
+                string nextStatus = authMissing ? "needs_reauth" : "error";
+
+                foreach (var acc in config.Accounts)
+                {
+                    if (acc.DeletedOnCloud || !acc.UseOsKeyring) continue;
+                    acc.LastStatus = nextStatus;
+                    acc.LastError = errMsg ?? string.Empty;
+                    reports.Add(new SyncAccountReportDto
+                    {
+                        externalIdentityKey = acc.ExternalIdentityKey,
+                        previousExternalIdentityKey = string.IsNullOrEmpty(acc.LegacyExternalIdentityKey) ? null : acc.LegacyExternalIdentityKey,
+                        displayName = string.IsNullOrEmpty(acc.DisplayName) ? "Tài khoản Google" : acc.DisplayName,
+                        email = acc.ShareEmailToCloud ? ConfigStore.GetDecryptedBoundEmail(acc) : null,
+                        shareEmailToCloud = acc.ShareEmailToCloud,
+                        inferredPlanTier = string.IsNullOrEmpty(acc.PlanTier) ? "unknown" : acc.PlanTier,
+                        planSource = string.IsNullOrEmpty(acc.PlanSource) ? "unknown" : acc.PlanSource,
+                        connectionStatus = nextStatus,
+                        errorCode = errCode,
+                        errorMessage = errMsg,
+                        quotas = new List<SyncQuotaItemDto>()
+                    });
+                }
+                return;
+            }
+
+            string resolvedPlanTier = (acpProbe != null && !string.IsNullOrEmpty(acpProbe.PlanTier) && acpProbe.PlanTier != "unknown")
+                ? acpProbe.PlanTier
+                : usageOutcome.InferredPlanTier;
+            string resolvedPlanSource = (acpProbe != null && acpProbe.PlanSource == "provider_verified" && acpProbe.PlanTier != "unknown")
+                ? "provider_verified"
+                : "inferred";
+
+            if (string.IsNullOrEmpty(observedEmail))
+            {
+                // Identity protection: NEVER attribute an unknown CLI session's quota to any Gmail profile.
+                foreach (var acc in config.Accounts)
+                {
+                    if (acc.DeletedOnCloud || !acc.UseOsKeyring) continue;
+                    acc.LastStatus = "needs_reauth";
+                    acc.LastError = "Không xác định được email đang đăng nhập trong CLI nên tạm ngưng ghi quota cho tài khoản này.";
+                    reports.Add(new SyncAccountReportDto
+                    {
+                        externalIdentityKey = acc.ExternalIdentityKey,
+                        previousExternalIdentityKey = string.IsNullOrEmpty(acc.LegacyExternalIdentityKey) ? null : acc.LegacyExternalIdentityKey,
+                        displayName = acc.DisplayName,
+                        email = acc.ShareEmailToCloud ? ConfigStore.GetDecryptedBoundEmail(acc) : null,
+                        shareEmailToCloud = acc.ShareEmailToCloud,
+                        inferredPlanTier = string.IsNullOrEmpty(acc.PlanTier) ? "unknown" : acc.PlanTier,
+                        planSource = string.IsNullOrEmpty(acc.PlanSource) ? "unknown" : acc.PlanSource,
+                        connectionStatus = "needs_reauth",
+                        errorCode = "IDENTITY_UNKNOWN",
+                        errorMessage = acc.LastError,
+                        quotas = new List<SyncQuotaItemDto>()
+                    });
+                }
+
+                reports.Add(new SyncAccountReportDto
+                {
+                    externalIdentityKey = "acp:unlinked-cli-session",
+                    displayName = "Phiên Antigravity hiện tại (chưa liên kết)",
+                    email = null,
+                    shareEmailToCloud = false,
+                    inferredPlanTier = resolvedPlanTier,
+                    planSource = resolvedPlanSource,
+                    connectionStatus = "unlinked_cli",
+                    quotas = usageOutcome.Quotas
+                });
+                return;
+            }
+
+            shouldDisconnectUnlinkedPlaceholder = true;
+            string deterministicKey = ConfigStore.ComputeDeterministicIdentityKey(config, observedEmail);
+            LocalAccountProfile matched = null;
+
+            foreach (var acc in config.Accounts)
+            {
+                if (!acc.UseOsKeyring) continue;
+                string accEmail = ConfigStore.GetDecryptedBoundEmail(acc);
+                if ((!string.IsNullOrEmpty(accEmail) && string.Equals(accEmail, observedEmail, StringComparison.OrdinalIgnoreCase)) ||
+                    string.Equals(acc.ExternalIdentityKey, deterministicKey, StringComparison.Ordinal))
+                {
+                    matched = acc;
+                    break;
+                }
+            }
+
+            // Migrate an unbound legacy os-keyring-default profile once the active Gmail is confirmed
+            if (matched == null)
+            {
+                foreach (var acc in config.Accounts)
+                {
+                    if (acc.UseOsKeyring && !acc.DeletedOnCloud && string.IsNullOrEmpty(ConfigStore.GetDecryptedBoundEmail(acc)))
+                    {
+                        matched = acc;
+                        matched.LegacyExternalIdentityKey = acc.ExternalIdentityKey;
+                        matched.ExternalIdentityKey = deterministicKey;
+                        break;
+                    }
+                }
+            }
+
+            if (matched == null)
+            {
+                matched = new LocalAccountProfile
+                {
+                    ProfileId = "keyring-" + Guid.NewGuid().ToString("N").Substring(0, 12),
+                    ExternalIdentityKey = deterministicKey,
+                    DisplayName = observedEmail,
+                    UseOsKeyring = true,
+                    ShareEmailToCloud = true,
+                    IdentitySource = "acp_oauth_session",
+                    IdentityVerificationState = "cli_provided"
+                };
+                config.Accounts.Add(matched);
+            }
+
+            if (!matched.DeletedOnCloud)
+            {
+                matched.ShareEmailToCloud = true;
+                if (string.IsNullOrEmpty(matched.DisplayName) || matched.DisplayName == "Tài khoản Antigravity mặc định")
+                {
+                    matched.DisplayName = observedEmail;
+                }
+                ConfigStore.SetBoundEmail(matched, observedEmail);
+                matched.IdentitySource = "acp_oauth_session";
+                matched.IdentityVerificationState = "cli_provided";
+                matched.PlanTier = resolvedPlanTier;
+                matched.PlanSource = resolvedPlanSource;
+                matched.LastStatus = "connected";
+                matched.LastError = string.Empty;
+                matched.LastSyncAtUtc = nowIso;
+
+                reports.Add(new SyncAccountReportDto
+                {
+                    externalIdentityKey = matched.ExternalIdentityKey,
+                    previousExternalIdentityKey = string.IsNullOrEmpty(matched.LegacyExternalIdentityKey) ? null : matched.LegacyExternalIdentityKey,
+                    displayName = matched.DisplayName,
+                    email = observedEmail,
+                    shareEmailToCloud = true,
+                    inferredPlanTier = resolvedPlanTier,
+                    planSource = resolvedPlanSource,
+                    connectionStatus = "connected",
+                    quotas = usageOutcome.Quotas
+                });
+            }
+
+            // Protect every other Gmail-bound profile from receiving quotas of the newly switched account
+            foreach (var acc in config.Accounts)
+            {
+                if (acc.DeletedOnCloud || !acc.UseOsKeyring || ReferenceEquals(acc, matched)) continue;
+                string otherEmail = ConfigStore.GetDecryptedBoundEmail(acc);
+                acc.LastStatus = "switched_away";
+                acc.LastError = "Antigravity CLI đang đăng nhập " + observedEmail + ". Nhấn Kết nối lại để chuyển về tài khoản này.";
+                reports.Add(new SyncAccountReportDto
+                {
+                    externalIdentityKey = acc.ExternalIdentityKey,
+                    previousExternalIdentityKey = string.IsNullOrEmpty(acc.LegacyExternalIdentityKey) ? null : acc.LegacyExternalIdentityKey,
+                    displayName = string.IsNullOrEmpty(acc.DisplayName) ? otherEmail : acc.DisplayName,
+                    email = acc.ShareEmailToCloud && !string.IsNullOrEmpty(otherEmail) ? otherEmail : null,
+                    shareEmailToCloud = acc.ShareEmailToCloud,
+                    inferredPlanTier = string.IsNullOrEmpty(acc.PlanTier) ? "unknown" : acc.PlanTier,
+                    planSource = string.IsNullOrEmpty(acc.PlanSource) ? "unknown" : acc.PlanSource,
+                    connectionStatus = "switched_away",
+                    errorCode = "CLI_ACTIVE_ACCOUNT_CHANGED",
+                    errorMessage = acc.LastError,
+                    quotas = new List<SyncQuotaItemDto>()
+                });
             }
         }
 

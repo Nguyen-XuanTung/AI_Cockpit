@@ -1,9 +1,10 @@
 import { useState } from 'react';
+import { LogOut } from 'lucide-react';
 import { useCockpit } from '../context/CockpitContext';
 import { apiFetch } from '../lib/apiClient';
 
 export function SettingsPage() {
-  const { settings, setThemePreference, refreshData } = useCockpit();
+  const { settings, setThemePreference, refreshData, logout } = useCockpit();
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
 
   async function updateSettings(patch: Record<string, unknown>) {
@@ -21,6 +22,10 @@ export function SettingsPage() {
             Tùy chỉnh giao diện, múi giờ hiển thị, chu kỳ đồng bộ và ngưỡng đánh dấu dữ liệu cũ.
           </p>
         </div>
+        <button type="button" className="ac-btn-secondary text-[var(--danger)]" onClick={() => void logout()}>
+          <LogOut size={16} />
+          <span>Đăng xuất</span>
+        </button>
       </div>
 
       {savedMsg ? (
