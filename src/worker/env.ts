@@ -7,6 +7,7 @@ export interface Env {
   ACCESS_KEY_HASH?: string;
   GOOGLE_CLIENT_ID?: string;
   OWNER_EMAIL?: string;
+  LIFEHUB?: Fetcher;
   LIFEHUB_APP_URL?: string;
   LIFEHUB_SERVICE_TOKEN_HASH?: string;
   LIFEHUB_WEBHOOK_URL?: string;

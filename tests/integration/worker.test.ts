@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { getPlatformProxy } from 'wrangler';
+import { dispatchAlertToLifehub } from '../../src/worker/application/quotaIngestionService';
 import { runRetentionAndHealthTick } from '../../src/worker/application/retentionService';
 import type { Env } from '../../src/worker/env';
 import worker from '../../src/worker/index';
@@ -1205,5 +1206,143 @@ describe('AI Cockpit Worker, Security, Sync & Performance Integration Suite (v1.
     expect(switchedAcc!.connectionStatus).toBe('switched_away');
     expect(switchedAcc!.lastSyncedAt).toBe(t1);
     expect(switchedAcc!.quotaGroups[0]?.remainingPercent).toBe(84);
+  }, 15_000);
+
+  it('supports internal Service Binding SSO handoff end-to-end, rejects expired/replayed tokens & sends HMAC webhook via env.LIFEHUB', async () => {
+    // Unauthorized handoff/create over internal host -> 401
+    const unauthCreate = await worker.fetch(
+      new Request('https://ai-cockpit.internal/api/v1/auth/handoff/create', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer wrong_token_12345678901234567890', 'Content-Type': 'application/json' },
+        body: '{}',
+      }),
+      env,
+    );
+    expect(unauthCreate.status).toBe(401);
+
+    // Valid service token via Service Binding URL https://ai-cockpit.internal
+    const okCreate = await worker.fetch(
+      new Request('https://ai-cockpit.internal/api/v1/auth/handoff/create', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${lifehubServiceToken}`, 'Content-Type': 'application/json' },
+        body: '{}',
+      }),
+      env,
+    );
+    expect(okCreate.status).toBe(200);
+    const { token, handoffPath } = (await okCreate.json()) as { token: string; handoffPath: string };
+    expect(handoffPath).toBe(`/auth/handoff?token=${encodeURIComponent(token)}`);
+
+    // Redeem over public HTTPS URL -> sets HttpOnly + Secure + SameSite=Lax cookies
+    const redeemRes = await worker.fetch(
+      new Request('https://ai-cockpit.hanpath.workers.dev/api/v1/auth/handoff/redeem', {
+        method: 'POST',
+        headers: { Origin: 'https://ai-cockpit.hanpath.workers.dev', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token }),
+      }),
+      env,
+    );
+    expect(redeemRes.status).toBe(200);
+    const setCookies = redeemRes.headers.getSetCookie?.() ?? [];
+    expect(setCookies.some((c) => c.startsWith('ac_session=') && c.includes('HttpOnly') && c.includes('Secure') && c.includes('SameSite=Lax'))).toBe(true);
+
+    const extracted = extractCookiesAndCsrf(redeemRes);
+    const ssoHeaders: Record<string, string> = {
+      Origin: 'https://ai-cockpit.hanpath.workers.dev',
+      Cookie: extracted.cookieHeader,
+      'X-CSRF-Token': extracted.csrfToken,
+      'Content-Type': 'application/json',
+    };
+
+    // Replay rejected -> 401
+    const replayRes = await worker.fetch(
+      new Request('https://ai-cockpit.hanpath.workers.dev/api/v1/auth/handoff/redeem', {
+        method: 'POST',
+        headers: { Origin: 'https://ai-cockpit.hanpath.workers.dev', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token }),
+      }),
+      env,
+    );
+    expect(replayRes.status).toBe(401);
+
+    // Expired handoff token rejected -> 401
+    const expiredRaw = 'expired_handoff_token_fixture_1234567890';
+    const expiredHash = await sha256Base64Url(expiredRaw);
+    await env.DB.prepare(
+      `INSERT INTO auth_handoff_tokens (id, token_hash, source_system, expires_at, created_at)
+       VALUES (?, ?, 'lifehub', '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z')`,
+    )
+      .bind(crypto.randomUUID(), expiredHash)
+      .run();
+    const expiredRes = await worker.fetch(
+      new Request('https://ai-cockpit.hanpath.workers.dev/api/v1/auth/handoff/redeem', {
+        method: 'POST',
+        headers: { Origin: 'https://ai-cockpit.hanpath.workers.dev', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: expiredRaw }),
+      }),
+      env,
+    );
+    expect(expiredRes.status).toBe(401);
+
+    // Verify SSO session accesses overview, accounts, pair-code & commands
+    const ovRes = await worker.fetch(
+      new Request('https://ai-cockpit.hanpath.workers.dev/api/v1/overview', { headers: ssoHeaders }),
+      env,
+    );
+    expect(ovRes.status).toBe(200);
+    const accRes = await worker.fetch(
+      new Request('https://ai-cockpit.hanpath.workers.dev/api/v1/accounts', { headers: ssoHeaders }),
+      env,
+    );
+    expect(accRes.status).toBe(200);
+    const pairRes = await worker.fetch(
+      new Request('https://ai-cockpit.hanpath.workers.dev/api/v1/devices/pair-code', {
+        method: 'POST',
+        headers: ssoHeaders,
+        body: '{}',
+      }),
+      env,
+    );
+    expect(pairRes.status).toBe(200);
+    const cmdRes = await worker.fetch(
+      new Request('https://ai-cockpit.hanpath.workers.dev/api/v1/devices/commands', {
+        method: 'POST',
+        headers: ssoHeaders,
+        body: JSON.stringify({ commandType: 'connect_google_account' }),
+      }),
+      env,
+    );
+    expect(cmdRes.status).toBe(201);
+
+    // Reverse webhook dispatch prefers env.LIFEHUB Service Binding when configured
+    const webhookCalls: Array<{ url: string; sig: string | null; evtId: string | null }> = [];
+    const boundEnv: Env = {
+      ...env,
+      LIFEHUB_WEBHOOK_URL: 'https://lifehub.hanpath.workers.dev/api/ai-cockpit/webhook/alert',
+      LIFEHUB_WEBHOOK_SECRET: 'test_wh_secret_123456',
+      LIFEHUB: {
+        fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+          const req = input instanceof Request ? input : new Request(input, init);
+          webhookCalls.push({
+            url: req.url,
+            sig: req.headers.get('X-AI-Cockpit-Signature'),
+            evtId: req.headers.get('X-AI-Cockpit-Event-Id'),
+          });
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+      } as unknown as Fetcher,
+    };
+    const sent = await dispatchAlertToLifehub(boundEnv, {
+      id: 'evt-sb-1',
+      accountId: 'acc-1',
+      alertType: 'low_20',
+      title: 'Cảnh báo',
+      body: 'Còn 15%',
+      createdAt: '2026-12-06T12:00:00Z',
+    });
+    expect(sent).toBe(true);
+    expect(webhookCalls[0]?.url).toBe('https://lifehub.internal/api/ai-cockpit/webhook/alert');
+    expect(webhookCalls[0]?.evtId).toBe('evt-sb-1');
+    expect((webhookCalls[0]?.sig ?? '').length).toBeGreaterThanOrEqual(32);
   }, 15_000);
 });

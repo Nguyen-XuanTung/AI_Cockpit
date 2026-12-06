@@ -22,8 +22,15 @@
   "triggers": {
     "crons": ["*/15 * * * *"]
   },
+  "services": [
+    {
+      "binding": "LIFEHUB",
+      "service": "lifehub"
+    }
+  ],
   "vars": {
     "ENVIRONMENT": "production",
-    "DEFAULT_TIMEZONE": "Asia/Ho_Chi_Minh"
+    "DEFAULT_TIMEZONE": "Asia/Ho_Chi_Minh",
+    "LIFEHUB_APP_URL": "https://lifehub.hanpath.workers.dev"
   }
 }

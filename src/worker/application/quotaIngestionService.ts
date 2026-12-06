@@ -30,14 +30,27 @@ export interface IngestSummary {
   migratedIdentityKeys: number;
 }
 
+function resolveLifehubWebhookPath(webhookUrl: string | undefined): string {
+  const raw = (webhookUrl ?? '').trim();
+  if (!raw) return '/api/ai-cockpit/webhook/alert';
+  if (raw.startsWith('/')) return raw;
+  try {
+    const parsed = new URL(raw);
+    return `${parsed.pathname}${parsed.search}`;
+  } catch {
+    return '/api/ai-cockpit/webhook/alert';
+  }
+}
+
 export async function dispatchAlertToLifehub(
   env: Env,
   alert: { id: string; accountId: string | null; alertType: string; title: string; body: string; createdAt: string },
-  fetchFn: typeof fetch = fetch,
+  fetchFn?: typeof fetch,
 ): Promise<boolean> {
   const webhookUrl = env.LIFEHUB_WEBHOOK_URL?.trim();
   const webhookSecret = env.LIFEHUB_WEBHOOK_SECRET?.trim();
-  if (!webhookUrl || !webhookSecret) return false;
+  if (!webhookSecret) return false;
+  if (!fetchFn && !env.LIFEHUB && !webhookUrl) return false;
 
   const timestampSec = String(Math.floor(Date.now() / 1000));
   const bodyJson = JSON.stringify({
@@ -54,7 +67,7 @@ export async function dispatchAlertToLifehub(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 4000);
   try {
-    const res = await fetchFn(webhookUrl, {
+    const reqInit: RequestInit = {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -64,7 +77,19 @@ export async function dispatchAlertToLifehub(
       },
       body: bodyJson,
       signal: controller.signal,
-    });
+    };
+
+    let res: Response;
+    if (fetchFn && webhookUrl) {
+      res = await fetchFn(webhookUrl, reqInit);
+    } else if (env.LIFEHUB) {
+      const path = resolveLifehubWebhookPath(webhookUrl);
+      res = await env.LIFEHUB.fetch(new Request(`https://lifehub.internal${path}`, reqInit));
+    } else if (webhookUrl) {
+      res = await fetch(webhookUrl, reqInit);
+    } else {
+      return false;
+    }
     return res.ok;
   } catch {
     return false;
